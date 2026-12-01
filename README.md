@@ -12,8 +12,7 @@ Vehicle Parking Managemnet System/
 │   ├── main.py                     # FastAPI app entrypoint & CORS configuration
 │   ├── config.py                   # App & database settings
 │   ├── database.py                 # SQLAlchemy engine, session maker & get_db dependency
-│   ├── models.py                   # SQLAlchemy declarative models (User, etc.)
-│   ├── schemas.py                  # Pydantic schemas for request validation & response serialization
+│   ├── models.py                   # SQLAlchemy declarative models (User, ParkingLocation, LandAssessment)
 │   ├── requirements.txt            # Python dependencies (FastAPI, Uvicorn, SQLAlchemy, Pydantic)
 │   ├── parking_system.db           # SQLite database
 │   └── routes/
