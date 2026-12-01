@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   UploadCloud,
   Image as ImageIcon,
@@ -11,6 +11,8 @@ import {
   Send,
   MapPin,
   Navigation,
+  LogIn,
+  UserPlus,
   Car,
   Bike,
   DollarSign,
@@ -38,7 +40,13 @@ const AIZAWL_LOCALITIES = [
   'Ramhlun'
 ];
 
-export default function LandAssessmentPage({ currentUser, onNavigateBack, onNavigateToFinder }) {
+export default function LandAssessmentPage({
+  currentUser,
+  onNavigateBack,
+  onNavigateToFinder,
+  onNavigateToLogin,
+  onNavigateToRegister
+}) {
   const fileInputRef = useRef(null);
   const trainedOnUploadRef = useRef(false);
 
@@ -51,7 +59,16 @@ export default function LandAssessmentPage({ currentUser, onNavigateBack, onNavi
   const [imagePreview, setImagePreview] = useState(null);
   const [areaEdited, setAreaEdited] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
-  const [assessmentResult, setAssessmentResult] = useState(null);
+  const [assessmentResult, setAssessmentResult] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem('pendingLandAssessment');
+      if (saved) {
+        sessionStorage.removeItem('pendingLandAssessment');
+        return JSON.parse(saved);
+      }
+    } catch {}
+    return null;
+  });
   const [errorMsg, setErrorMsg] = useState('');
 
   // Admin Verification submission state (available when overall_score > 80)
@@ -66,6 +83,27 @@ export default function LandAssessmentPage({ currentUser, onNavigateBack, onNavi
   });
   const [submittingVerify, setSubmittingVerify] = useState(false);
   const [verifyFeedback, setVerifyFeedback] = useState({ type: '', message: '' });
+
+  useEffect(() => {
+    if (currentUser) {
+      setVerifyLocation((prev) => ({
+        ...prev,
+        owner_name: prev.owner_name || currentUser.full_name || '',
+        contact_phone: prev.contact_phone || currentUser.phone || ''
+      }));
+    }
+  }, [currentUser]);
+
+  const isAuthenticated = Boolean(currentUser && localStorage.getItem('authToken'));
+
+  const saveAndGoAuth = (navigateFn) => {
+    if (assessmentResult) {
+      try {
+        sessionStorage.setItem('pendingLandAssessment', JSON.stringify(assessmentResult));
+      } catch {}
+    }
+    if (navigateFn) navigateFn();
+  };
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
@@ -550,11 +588,39 @@ export default function LandAssessmentPage({ currentUser, onNavigateBack, onNavi
                         </button>
                       </div>
                     </div>
+                  ) : !isAuthenticated ? (
+                    <div className="verification-submitted-box">
+                      <h4>Register or Login to Send Details</h4>
+                      <p>
+                        Your plot scored <strong>{assessmentResult.overall_score}/100</strong> and qualifies for Admin verification. Please register or sign in before sending your location and image details.
+                      </p>
+                      <div className="cta-actions-row">
+                        <button
+                          type="button"
+                          className="btn-save-listing"
+                          onClick={() => saveAndGoAuth(onNavigateToLogin)}
+                        >
+                          <LogIn size={15} />
+                          <span>Login to Continue</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-gps-fill"
+                          onClick={() => saveAndGoAuth(onNavigateToRegister)}
+                        >
+                          <UserPlus size={15} />
+                          <span>Register Account</span>
+                        </button>
+                        <button type="button" className="btn-test-another" onClick={resetForm}>
+                          Assess Another Plot
+                        </button>
+                      </div>
+                    </div>
                   ) : (
                     <form onSubmit={handleSubmitToAdmin} className="admin-verify-form">
                       <h4>Eligible for Admin Verification (Score {assessmentResult.overall_score} &gt; 80)</h4>
                       <p>
-                        Your space qualifies! Add the exact parking location details to send the evaluated image and location to Admin for final verification.
+                        Signed in as <strong>{currentUser.full_name}</strong>. Add your parking location details to send this image and location to Admin.
                       </p>
 
                       <div className="verify-form-grid">

@@ -850,9 +850,16 @@ export async function evaluateParkingAIApi(imageDataBase64, approxAreaSqft = 150
 }
 
 export async function submitLandVerificationApi(assessmentId, locationPayload) {
+  const token = localStorage.getItem('authToken');
+  if (!token) {
+    throw new Error('Please register or log in before sending details to Admin.');
+  }
   const response = await fetch(`${API_BASE_URL}/parking/land-assessments/${assessmentId}/submit-verification`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
     body: JSON.stringify(locationPayload),
   });
   const data = await response.json();

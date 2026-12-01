@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from typing import Optional, List
 from database import get_db
 from models import ParkingLocation, ParkingSlot, BookingHistory, LandAssessment, User
-from routes.auth import require_admin
+from routes.auth import get_current_user, require_admin
 from datetime import datetime, timedelta
 import random
 import uuid
@@ -1166,6 +1166,7 @@ class AdminVerificationDecisionRequest(BaseModel):
 def submit_land_for_admin_verification(
     assessment_id: int,
     req: SubmitVerificationRequest,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     assessment = db.query(LandAssessment).filter(LandAssessment.id == assessment_id).first()
@@ -1196,10 +1197,8 @@ def submit_land_for_admin_verification(
     assessment.address = address
     assessment.latitude = float(lat)
     assessment.longitude = float(lng)
-    if req.owner_name and req.owner_name.strip():
-        assessment.owner_name = req.owner_name.strip()
-    if req.contact_phone and req.contact_phone.strip():
-        assessment.contact_phone = req.contact_phone.strip()
+    assessment.owner_name = (req.owner_name or "").strip() or current_user.full_name
+    assessment.contact_phone = (req.contact_phone or "").strip() or current_user.phone
 
     assessment.submitted_for_verification = True
     assessment.verification_status = "PENDING"

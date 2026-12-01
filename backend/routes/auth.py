@@ -52,23 +52,33 @@ def verify_auth_token(token: str) -> dict:
         )
 
 
-def require_admin(request: Request, db: Session = Depends(get_db)) -> User:
-    """FastAPI dependency enforcing authenticated admin access on protected routes."""
+def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
+    """FastAPI dependency requiring any registered & logged-in user via Bearer token."""
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Admin authentication required",
+            detail="Please register or log in before sending details.",
         )
     token = auth_header[7:].strip()
     payload = verify_auth_token(token)
     user = db.query(User).filter(User.id == payload.get("uid")).first()
-    if not user or user.role != "admin":
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account not found. Please log in again.",
+        )
+    return user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    """FastAPI dependency enforcing authenticated admin access on protected routes."""
+    if current_user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Restricted: only Admin accounts can access this panel",
         )
-    return user
+    return current_user
 
 class RegisterRequest(BaseModel):
     fullName: str

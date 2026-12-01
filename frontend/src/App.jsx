@@ -8,6 +8,7 @@ import AdminVerificationPanel from './pages/admin/AdminVerificationPanel';
 
 export default function App() {
   const [currentPage, setCurrentPage] = useState('finder'); // 'finder' | 'history' | 'land' | 'admin' | 'login' | 'register'
+  const [returnPageAfterAuth, setReturnPageAfterAuth] = useState(null);
   const [currentUser, setCurrentUser] = useState(() => {
     try {
       const saved = localStorage.getItem('currentUser');
@@ -19,7 +20,16 @@ export default function App() {
 
   const handleLoginSuccess = (user) => {
     setCurrentUser(user);
-    setCurrentPage(user?.role === 'admin' ? 'admin' : 'finder');
+    if (user?.role === 'admin') {
+      setReturnPageAfterAuth(null);
+      setCurrentPage('admin');
+    } else if (returnPageAfterAuth) {
+      const target = returnPageAfterAuth;
+      setReturnPageAfterAuth(null);
+      setCurrentPage(target);
+    } else {
+      setCurrentPage('finder');
+    }
   };
 
   const handleLogout = () => {
@@ -62,6 +72,14 @@ export default function App() {
           currentUser={currentUser}
           onNavigateBack={() => setCurrentPage('finder')}
           onNavigateToFinder={() => setCurrentPage('finder')}
+          onNavigateToLogin={() => {
+            setReturnPageAfterAuth('land');
+            setCurrentPage('login');
+          }}
+          onNavigateToRegister={() => {
+            setReturnPageAfterAuth('land');
+            setCurrentPage('register');
+          }}
         />
       )}
 
