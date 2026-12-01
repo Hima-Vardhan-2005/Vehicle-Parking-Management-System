@@ -1,15 +1,74 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
+import base64
+import hashlib
+import hmac
+import json
 import re
+import time
 
+from config import settings
 from database import get_db
 from models import User
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 EMAIL_REGEX = r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$'
+TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+
+
+def create_auth_token(user: User) -> str:
+    """Creates an HMAC-SHA256 signed session token containing user id and role."""
+    payload = {
+        "uid": user.id,
+        "email": user.email,
+        "role": user.role,
+        "exp": int(time.time()) + TOKEN_TTL_SECONDS,
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(settings.SECRET_KEY.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def verify_auth_token(token: str) -> dict:
+    """Verifies token signature and expiration; raises HTTPException if invalid."""
+    try:
+        b64, sig = token.strip().split(".", 1)
+        expected = hmac.new(settings.SECRET_KEY.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            raise ValueError("Signature mismatch")
+        padding = "=" * (-len(b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64 + padding).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise ValueError("Token expired")
+        return payload
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token",
+        )
+
+
+def require_admin(request: Request, db: Session = Depends(get_db)) -> User:
+    """FastAPI dependency enforcing authenticated admin access on protected routes."""
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin authentication required",
+        )
+    token = auth_header[7:].strip()
+    payload = verify_auth_token(token)
+    user = db.query(User).filter(User.id == payload.get("uid")).first()
+    if not user or user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Restricted: only Admin accounts can access this panel",
+        )
+    return user
 
 class RegisterRequest(BaseModel):
     fullName: str
@@ -76,5 +135,6 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
 
     return {
         "message": "Login successful",
-        "user": user.to_dict()
+        "user": user.to_dict(),
+        "token": create_auth_token(user),
     }

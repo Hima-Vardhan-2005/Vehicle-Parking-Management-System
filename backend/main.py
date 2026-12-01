@@ -1,13 +1,13 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from database import engine, Base
+from database import init_db
 from routes.auth import router as auth_router
 from routes.parking import router as parking_router
 import uvicorn
 import os
 
-# Create database tables
-Base.metadata.create_all(bind=engine)
+# Create database tables, apply lightweight migrations, and ensure admin user exists
+init_db()
 
 app = FastAPI(
     title="Smart Vehicle Parking Management System API",

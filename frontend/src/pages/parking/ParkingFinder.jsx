@@ -21,7 +21,8 @@ import {
   LogIn,
   UserPlus,
   LogOut,
-  Building2
+  Building2,
+  ShieldCheck
 } from 'lucide-react';
 import {
   fetchAizawlLocations,
@@ -46,6 +47,7 @@ export default function ParkingFinder({
   onNavigateBack,
   onNavigateToHistory,
   onNavigateToLand,
+  onNavigateToAdmin,
   currentUser,
   onNavigateToLogin,
   onNavigateToRegister,
@@ -312,6 +314,18 @@ export default function ParkingFinder({
                 >
                   <Sparkles size={15} />
                   <span>Rent Land as Parking</span>
+                </button>
+              )}
+
+              {currentUser?.role === 'admin' && onNavigateToAdmin && (
+                <button
+                  type="button"
+                  onClick={onNavigateToAdmin}
+                  className="subnav-btn btn-history"
+                  style={{ borderColor: '#2563eb', color: '#1d4ed8' }}
+                >
+                  <ShieldCheck size={15} />
+                  <span>Admin Panel</span>
                 </button>
               )}
 

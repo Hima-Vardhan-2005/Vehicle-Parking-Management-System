@@ -170,6 +170,14 @@ class LandAssessment(Base):
     water_drainage = Column(String(50), default="Adequate Drainage")
     factors_analysis = Column(JSON, nullable=True)
     recommendations = Column(JSON, nullable=True)
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    submitted_for_verification = Column(Boolean, default=False)
+    verification_status = Column(String(30), default="NOT_SUBMITTED") # NOT_SUBMITTED, PENDING, APPROVED, REJECTED
+    admin_notes = Column(Text, nullable=True)
+    submitted_at = Column(DateTime, nullable=True)
+    verified_at = Column(DateTime, nullable=True)
+    verified_by = Column(String(120), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     def to_dict(self):
@@ -195,5 +203,13 @@ class LandAssessment(Base):
             "water_drainage": self.water_drainage,
             "factors_analysis": self.factors_analysis or [],
             "recommendations": self.recommendations or [],
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "submitted_for_verification": bool(self.submitted_for_verification),
+            "verification_status": self.verification_status or "NOT_SUBMITTED",
+            "admin_notes": self.admin_notes,
+            "submitted_at": self.submitted_at.isoformat() if self.submitted_at else None,
+            "verified_at": self.verified_at.isoformat() if self.verified_at else None,
+            "verified_by": self.verified_by,
             "created_at": self.created_at.isoformat() if self.created_at else None
         }

@@ -4,9 +4,10 @@ import RegisterPage from './pages/register/RegisterPage';
 import ParkingFinder from './pages/parking/ParkingFinder';
 import BookingHistoryPage from './pages/history/BookingHistory';
 import LandAssessmentPage from './pages/land/LandAssessment';
+import AdminVerificationPanel from './pages/admin/AdminVerificationPanel';
 
 export default function App() {
-  const [currentPage, setCurrentPage] = useState('finder'); // 'finder' | 'history' | 'land' | 'login' | 'register'
+  const [currentPage, setCurrentPage] = useState('finder'); // 'finder' | 'history' | 'land' | 'admin' | 'login' | 'register'
   const [currentUser, setCurrentUser] = useState(() => {
     try {
       const saved = localStorage.getItem('currentUser');
@@ -18,12 +19,16 @@ export default function App() {
 
   const handleLoginSuccess = (user) => {
     setCurrentUser(user);
-    setCurrentPage('finder');
+    setCurrentPage(user?.role === 'admin' ? 'admin' : 'finder');
   };
 
   const handleLogout = () => {
     localStorage.removeItem('currentUser');
+    localStorage.removeItem('authToken');
     setCurrentUser(null);
+    if (currentPage === 'admin') {
+      setCurrentPage('finder');
+    }
   };
 
   return (
@@ -40,6 +45,7 @@ export default function App() {
           onLogout={handleLogout}
           onNavigateToHistory={() => setCurrentPage('history')}
           onNavigateToLand={() => setCurrentPage('land')}
+          onNavigateToAdmin={() => setCurrentPage('admin')}
         />
       )}
 
@@ -53,8 +59,18 @@ export default function App() {
 
       {currentPage === 'land' && (
         <LandAssessmentPage
+          currentUser={currentUser}
           onNavigateBack={() => setCurrentPage('finder')}
           onNavigateToFinder={() => setCurrentPage('finder')}
+        />
+      )}
+
+      {currentPage === 'admin' && (
+        <AdminVerificationPanel
+          currentUser={currentUser}
+          onNavigateBack={() => setCurrentPage('finder')}
+          onNavigateToLogin={() => setCurrentPage('login')}
+          onLogout={handleLogout}
         />
       )}
 

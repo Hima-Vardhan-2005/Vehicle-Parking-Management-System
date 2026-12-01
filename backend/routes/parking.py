@@ -4,6 +4,7 @@ from pydantic import BaseModel
 from typing import Optional, List
 from database import get_db
 from models import ParkingLocation, ParkingSlot, BookingHistory, LandAssessment, User
+from routes.auth import require_admin
 from datetime import datetime, timedelta
 import random
 import uuid
@@ -1128,6 +1129,187 @@ def get_all_land_assessments(db: Session = Depends(get_db)):
     return {
         "total": len(items),
         "assessments": [item.to_dict() for item in items]
+    }
+
+
+LOCALITY_FALLBACK_COORDS = {
+    "dawrpui": (23.7315, 92.7179),
+    "zarkawt": (23.7378, 92.7153),
+    "khatla": (23.7196, 92.7145),
+    "chanmari": (23.7460, 92.7230),
+    "mission veng": (23.7140, 92.7225),
+    "bawngkawn": (23.7582, 92.7351),
+    "dinthar": (23.7361, 92.7118),
+    "tuikual": (23.7290, 92.7110),
+    "kulikawn": (23.7105, 92.7245),
+    "ramhlun": (23.7508, 92.7270),
+}
+
+
+class SubmitVerificationRequest(BaseModel):
+    land_title: str
+    locality: str
+    address: str
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    owner_name: Optional[str] = None
+    contact_phone: Optional[str] = None
+
+
+class AdminVerificationDecisionRequest(BaseModel):
+    decision: str  # "APPROVED" or "REJECTED"
+    admin_notes: Optional[str] = ""
+    hourly_rate: Optional[float] = 25.0
+
+
+@router.post("/land-assessments/{assessment_id}/submit-verification")
+def submit_land_for_admin_verification(
+    assessment_id: int,
+    req: SubmitVerificationRequest,
+    db: Session = Depends(get_db),
+):
+    assessment = db.query(LandAssessment).filter(LandAssessment.id == assessment_id).first()
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Land assessment record not found")
+
+    if (assessment.overall_score or 0) <= 80:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Overall score must be above 80 to send to Admin for verification (current score: {assessment.overall_score}).",
+        )
+
+    title = req.land_title.strip()
+    locality = req.locality.strip() or "Aizawl"
+    address = req.address.strip()
+    if not title or not address:
+        raise HTTPException(status_code=400, detail="Location title and full address are required for admin verification.")
+
+    lat = req.latitude
+    lng = req.longitude
+    if lat is None or lng is None:
+        fallback_lat, fallback_lng = LOCALITY_FALLBACK_COORDS.get(locality.lower(), (23.7271, 92.7176))
+        lat = lat if lat is not None else fallback_lat
+        lng = lng if lng is not None else fallback_lng
+
+    assessment.land_title = title
+    assessment.locality = locality
+    assessment.address = address
+    assessment.latitude = float(lat)
+    assessment.longitude = float(lng)
+    if req.owner_name and req.owner_name.strip():
+        assessment.owner_name = req.owner_name.strip()
+    if req.contact_phone and req.contact_phone.strip():
+        assessment.contact_phone = req.contact_phone.strip()
+
+    assessment.submitted_for_verification = True
+    assessment.verification_status = "PENDING"
+    assessment.submitted_at = datetime.utcnow()
+
+    db.commit()
+    db.refresh(assessment)
+
+    return {
+        "message": "Submitted image and location to Admin for verification.",
+        "assessment": assessment.to_dict(),
+    }
+
+
+@router.get("/admin/verifications")
+def get_admin_verification_queue(
+    status_filter: Optional[str] = "ALL",
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    all_submitted = (
+        db.query(LandAssessment)
+        .filter(LandAssessment.submitted_for_verification == True)
+        .order_by(LandAssessment.submitted_at.desc(), LandAssessment.created_at.desc())
+        .all()
+    )
+
+    counts = {
+        "total": len(all_submitted),
+        "pending": sum(1 for x in all_submitted if (x.verification_status or "PENDING") == "PENDING"),
+        "approved": sum(1 for x in all_submitted if x.verification_status == "APPROVED"),
+        "rejected": sum(1 for x in all_submitted if x.verification_status == "REJECTED"),
+    }
+
+    sf = (status_filter or "ALL").upper()
+    if sf in ("PENDING", "APPROVED", "REJECTED"):
+        filtered = [x.to_dict() for x in all_submitted if (x.verification_status or "PENDING") == sf]
+    else:
+        filtered = [x.to_dict() for x in all_submitted]
+
+    return {
+        "admin": admin_user.full_name,
+        "counts": counts,
+        "verifications": filtered,
+    }
+
+
+@router.post("/admin/verifications/{assessment_id}/decision")
+def decide_admin_verification(
+    assessment_id: int,
+    req: AdminVerificationDecisionRequest,
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    decision = req.decision.strip().upper()
+    if decision not in ("APPROVED", "REJECTED"):
+        raise HTTPException(status_code=400, detail="Decision must be APPROVED or REJECTED.")
+
+    assessment = db.query(LandAssessment).filter(LandAssessment.id == assessment_id).first()
+    if not assessment or not assessment.submitted_for_verification:
+        raise HTTPException(status_code=404, detail="Submitted verification request not found.")
+
+    previous_status = assessment.verification_status
+    assessment.verification_status = decision
+    assessment.admin_notes = (req.admin_notes or "").strip()
+    assessment.verified_at = datetime.utcnow()
+    assessment.verified_by = admin_user.full_name
+
+    published_location = None
+    if decision == "APPROVED" and previous_status != "APPROVED":
+        existing_loc = db.query(ParkingLocation).filter(ParkingLocation.name == assessment.land_title).first()
+        if not existing_loc:
+            cars = max(1, int(assessment.estimated_capacity_cars or 1))
+            bikes = max(0, int(assessment.estimated_capacity_bikes or 2))
+            total_slots = cars + bikes
+            lat = assessment.latitude or 23.7271
+            lng = assessment.longitude or 92.7176
+            loc = ParkingLocation(
+                name=assessment.land_title,
+                locality=assessment.locality,
+                address=assessment.address,
+                city="Aizawl",
+                state="Mizoram",
+                latitude=lat,
+                longitude=lng,
+                hourly_rate=float(req.hourly_rate or 25.0),
+                total_slots=total_slots,
+                available_slots=total_slots,
+                booked_slots=0,
+                occupied_slots=0,
+                status="Available",
+                vehicle_types="Car, Two-Wheeler",
+                image_tag="verified",
+                features=f"Admin Verified, {assessment.surface_condition or 'Paved'}, {assessment.lighting_night_safety or 'Lit'}",
+            )
+            db.add(loc)
+            db.flush()
+            for i in range(1, cars + 1):
+                db.add(ParkingSlot(location_id=loc.id, slot_number=f"V-C{i:02d}", slot_type="Car", floor="Ground Floor", status="empty"))
+            for j in range(1, bikes + 1):
+                db.add(ParkingSlot(location_id=loc.id, slot_number=f"V-B{j:02d}", slot_type="Bike", floor="Two-Wheeler Bay", status="empty"))
+            published_location = loc.id
+
+    db.commit()
+    db.refresh(assessment)
+
+    return {
+        "message": f"Plot {decision.lower()} by admin ({admin_user.full_name}).",
+        "assessment": assessment.to_dict(),
+        "published_location_id": published_location,
     }
 
 class ImageEvaluationRequest(BaseModel):

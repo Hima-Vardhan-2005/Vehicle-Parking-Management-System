@@ -8,7 +8,9 @@ import {
   Sparkles,
   ShieldCheck,
   Layers,
-  FileCheck,
+  Send,
+  MapPin,
+  Navigation,
   Car,
   Bike,
   DollarSign,
@@ -16,10 +18,27 @@ import {
   CloudRain,
   Droplets
 } from 'lucide-react';
-import { submitLandAssessmentApi, trainLandImageModelApi } from '../../services/parkingService';
+import {
+  submitLandAssessmentApi,
+  trainLandImageModelApi,
+  submitLandVerificationApi
+} from '../../services/parkingService';
 import './LandAssessment.css';
 
-export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder }) {
+const AIZAWL_LOCALITIES = [
+  'Dawrpui',
+  'Zarkawt',
+  'Khatla',
+  'Chanmari',
+  'Mission Veng',
+  'Bawngkawn',
+  'Dinthar',
+  'Tuikual',
+  'Kulikawn',
+  'Ramhlun'
+];
+
+export default function LandAssessmentPage({ currentUser, onNavigateBack, onNavigateToFinder }) {
   const fileInputRef = useRef(null);
   const trainedOnUploadRef = useRef(false);
 
@@ -34,6 +53,19 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
   const [analyzing, setAnalyzing] = useState(false);
   const [assessmentResult, setAssessmentResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
+
+  // Admin Verification submission state (available when overall_score > 80)
+  const [verifyLocation, setVerifyLocation] = useState({
+    land_title: '',
+    locality: 'Dawrpui',
+    address: '',
+    latitude: '',
+    longitude: '',
+    owner_name: currentUser?.full_name || '',
+    contact_phone: currentUser?.phone || ''
+  });
+  const [submittingVerify, setSubmittingVerify] = useState(false);
+  const [verifyFeedback, setVerifyFeedback] = useState({ type: '', message: '' });
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
@@ -106,7 +138,64 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
     setAssessmentResult(null);
     setImagePreview(null);
     setAreaEdited(false);
+    setVerifyFeedback({ type: '', message: '' });
     trainedOnUploadRef.current = false;
+  };
+
+  const handleDetectGps = () => {
+    if (!navigator.geolocation) {
+      setVerifyFeedback({ type: 'error', message: 'Geolocation is not supported by this browser.' });
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setVerifyLocation((prev) => ({
+          ...prev,
+          latitude: pos.coords.latitude.toFixed(6),
+          longitude: pos.coords.longitude.toFixed(6)
+        }));
+        setVerifyFeedback({ type: '', message: '' });
+      },
+      () => {
+        setVerifyFeedback({ type: 'error', message: 'Could not read GPS location. Enter address or coordinates manually.' });
+      }
+    );
+  };
+
+  const handleSubmitToAdmin = async (e) => {
+    e.preventDefault();
+    if (!assessmentResult || (assessmentResult.overall_score || 0) <= 80) return;
+
+    if (!verifyLocation.land_title.trim() || !verifyLocation.address.trim()) {
+      setVerifyFeedback({ type: 'error', message: 'Please enter a site name and full address before sending to Admin.' });
+      return;
+    }
+
+    try {
+      setSubmittingVerify(true);
+      setVerifyFeedback({ type: '', message: '' });
+      const res = await submitLandVerificationApi(assessmentResult.id, {
+        land_title: verifyLocation.land_title.trim(),
+        locality: verifyLocation.locality,
+        address: verifyLocation.address.trim(),
+        latitude: verifyLocation.latitude !== '' ? parseFloat(verifyLocation.latitude) : null,
+        longitude: verifyLocation.longitude !== '' ? parseFloat(verifyLocation.longitude) : null,
+        owner_name: verifyLocation.owner_name.trim() || undefined,
+        contact_phone: verifyLocation.contact_phone.trim() || undefined
+      });
+      setAssessmentResult((prev) => ({
+        ...prev,
+        ...res.assessment
+      }));
+      setVerifyFeedback({
+        type: 'success',
+        message: 'Sent! Image and location submitted to the Admin Verification Panel.'
+      });
+    } catch (err) {
+      setVerifyFeedback({ type: 'error', message: err.message || 'Submission failed' });
+    } finally {
+      setSubmittingVerify(false);
+    }
   };
 
   return (
@@ -437,19 +526,140 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
 
             <div className="recommendations-card" style={{ gridColumn: assessmentResult.image_url ? 'auto' : '1 / -1' }}>
               <div className="onboarding-action-box" style={{ marginTop: 0 }}>
-                <h4>Ready to List Your Space in Aizawl?</h4>
-                <p>
-                  Your land has been evaluated as <strong>{assessmentResult.viability_verdict}</strong> across Sanitation, Lighting, Security from Rain, and Other criteria.
-                </p>
-                <div className="cta-actions-row">
-                  <button className="btn-save-listing" onClick={() => alert('Land assessment record saved to your Aizawl parking manager ledger!')}>
-                    <FileCheck size={16} />
-                    <span>Save Land Listing</span>
-                  </button>
-                  <button className="btn-test-another" onClick={resetForm}>
-                    Assess Another Plot
-                  </button>
-                </div>
+                {assessmentResult.overall_score > 80 ? (
+                  assessmentResult.submitted_for_verification ? (
+                    <div className="verification-submitted-box">
+                      <div className="verification-status-pill">
+                        <CheckCircle2 size={18} />
+                        <span>
+                          Sent to Admin for Verification ({assessmentResult.verification_status || 'PENDING'})
+                        </span>
+                      </div>
+                      <p className="verification-loc-summary">
+                        <MapPin size={14} />
+                        <span>
+                          <strong>{assessmentResult.land_title}</strong> — {assessmentResult.address}, {assessmentResult.locality}
+                          {assessmentResult.latitude && assessmentResult.longitude
+                            ? ` (${Number(assessmentResult.latitude).toFixed(4)}, ${Number(assessmentResult.longitude).toFixed(4)})`
+                            : ''}
+                        </span>
+                      </p>
+                      <div className="cta-actions-row">
+                        <button type="button" className="btn-test-another" onClick={resetForm}>
+                          Assess Another Plot
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <form onSubmit={handleSubmitToAdmin} className="admin-verify-form">
+                      <h4>Eligible for Admin Verification (Score {assessmentResult.overall_score} &gt; 80)</h4>
+                      <p>
+                        Your space qualifies! Add the exact parking location details to send the evaluated image and location to Admin for final verification.
+                      </p>
+
+                      <div className="verify-form-grid">
+                        <div className="field-group full-width">
+                          <label>Parking Location Name *</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. Dawrpui Covered Bay"
+                            value={verifyLocation.land_title}
+                            onChange={(e) => setVerifyLocation((p) => ({ ...p, land_title: e.target.value }))}
+                            required
+                          />
+                        </div>
+
+                        <div className="field-group">
+                          <label>Locality *</label>
+                          <select
+                            value={verifyLocation.locality}
+                            onChange={(e) => setVerifyLocation((p) => ({ ...p, locality: e.target.value }))}
+                          >
+                            {AIZAWL_LOCALITIES.map((loc) => (
+                              <option key={loc} value={loc}>{loc}</option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="field-group">
+                          <label>Contact Phone</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. +91 98620 XXXXX"
+                            value={verifyLocation.contact_phone}
+                            onChange={(e) => setVerifyLocation((p) => ({ ...p, contact_phone: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="field-group full-width">
+                          <label>Full Address / Landmark *</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. Near Millennium Centre, Main Road, Aizawl"
+                            value={verifyLocation.address}
+                            onChange={(e) => setVerifyLocation((p) => ({ ...p, address: e.target.value }))}
+                            required
+                          />
+                        </div>
+
+                        <div className="field-group">
+                          <label>Latitude (Optional)</label>
+                          <input
+                            type="number"
+                            step="any"
+                            placeholder="23.7315"
+                            value={verifyLocation.latitude}
+                            onChange={(e) => setVerifyLocation((p) => ({ ...p, latitude: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="field-group">
+                          <label>Longitude (Optional)</label>
+                          <input
+                            type="number"
+                            step="any"
+                            placeholder="92.7179"
+                            value={verifyLocation.longitude}
+                            onChange={(e) => setVerifyLocation((p) => ({ ...p, longitude: e.target.value }))}
+                          />
+                        </div>
+                      </div>
+
+                      {verifyFeedback.message && (
+                        <div className={verifyFeedback.type === 'error' ? 'error-alert' : 'verification-status-pill'}>
+                          {verifyFeedback.type === 'error' ? <AlertTriangle size={16} /> : <CheckCircle2 size={16} />}
+                          <span>{verifyFeedback.message}</span>
+                        </div>
+                      )}
+
+                      <div className="cta-actions-row">
+                        <button type="button" className="btn-gps-fill" onClick={handleDetectGps}>
+                          <Navigation size={15} />
+                          <span>Use Current GPS</span>
+                        </button>
+                        <button type="submit" className="btn-save-listing" disabled={submittingVerify}>
+                          <Send size={15} />
+                          <span>{submittingVerify ? 'Sending to Admin...' : 'Send to Admin Verification'}</span>
+                        </button>
+                        <button type="button" className="btn-test-another" onClick={resetForm}>
+                          Assess Another Plot
+                        </button>
+                      </div>
+                    </form>
+                  )
+                ) : (
+                  <>
+                    <h4>Not Eligible for Admin Verification Yet</h4>
+                    <p>
+                      Overall score is <strong>{assessmentResult.overall_score}/100</strong>. A score above <strong>80</strong> is required before sending the plot image and location to Admin for verification.
+                    </p>
+                    <div className="cta-actions-row">
+                      <button type="button" className="btn-test-another" onClick={resetForm}>
+                        Assess Another Plot
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           </div>

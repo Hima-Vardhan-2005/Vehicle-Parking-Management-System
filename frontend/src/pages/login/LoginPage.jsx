@@ -43,6 +43,9 @@ export default function LoginPage({ onNavigateToRegister, onNavigateToFinder, on
       });
 
       localStorage.setItem('currentUser', JSON.stringify(res.user));
+      if (res.token) {
+        localStorage.setItem('authToken', res.token);
+      }
       if (onLoginSuccess) {
         setTimeout(() => {
           onLoginSuccess(res.user);

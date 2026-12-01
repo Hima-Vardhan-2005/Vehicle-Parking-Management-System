@@ -849,4 +849,58 @@ export async function evaluateParkingAIApi(imageDataBase64, approxAreaSqft = 150
   }
 }
 
+export async function submitLandVerificationApi(assessmentId, locationPayload) {
+  const response = await fetch(`${API_BASE_URL}/parking/land-assessments/${assessmentId}/submit-verification`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(locationPayload),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.detail || 'Failed to submit plot for admin verification');
+  }
+  return data;
+}
+
+function getAdminAuthHeaders() {
+  const token = localStorage.getItem('authToken');
+  if (!token) {
+    throw new Error('Admin login required.');
+  }
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+}
+
+export async function fetchAdminVerificationsApi(statusFilter = 'ALL') {
+  const headers = getAdminAuthHeaders();
+  const response = await fetch(
+    `${API_BASE_URL}/parking/admin/verifications?status_filter=${encodeURIComponent(statusFilter)}`,
+    { headers }
+  );
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.detail || 'Failed to load admin verification queue');
+  }
+  return data;
+}
+
+export async function decideAdminVerificationApi(assessmentId, decisionPayload) {
+  const headers = getAdminAuthHeaders();
+  const response = await fetch(
+    `${API_BASE_URL}/parking/admin/verifications/${assessmentId}/decision`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(decisionPayload),
+    }
+  );
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.detail || 'Failed to record verification decision');
+  }
+  return data;
+}
+
 
