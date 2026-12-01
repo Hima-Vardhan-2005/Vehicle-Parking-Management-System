@@ -1,0 +1,130 @@
+dialog.auth-modal-dialog {
+  border: 1px solid #e2e8f0;
+  border-radius: 16px;
+  padding: 0;
+  margin: auto;
+  width: min(92vw, 440px);
+  max-height: 90vh;
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 24px 48px -12px rgba(15, 23, 42, 0.28);
+  overflow: hidden;
+}
+
+dialog.auth-modal-dialog.is-wide {
+  width: min(94vw, 540px);
+}
+
+dialog.auth-modal-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  animation: modalPopIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+dialog.auth-modal-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.auth-modal-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+@keyframes modalPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.auth-modal-shell {
+  display: flex;
+  flex-direction: column;
+  max-height: 90vh;
+  width: 100%;
+}
+
+.auth-modal-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.9rem 1.25rem;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+  flex-shrink: 0;
+}
+
+.company-brand-lockup {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.company-logo-svg {
+  flex-shrink: 0;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+  border-radius: 10px;
+}
+
+.company-logo-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.company-logo-name {
+  font-size: 0.98rem;
+  font-weight: 800;
+  color: #0f172a;
+  letter-spacing: -0.01em;
+}
+
+.company-logo-tag {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.auth-modal-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.auth-modal-close:hover {
+  background: #fee2e2;
+  border-color: #fecaca;
+  color: #dc2626;
+}
+
+.auth-modal-body {
+  padding: 1.35rem 1.5rem 1.5rem;
+  overflow-y: auto;
+}
+
+.auth-modal-body .brand-header {
+  margin-bottom: 1.15rem;
+  text-align: left;
+}
+
+.auth-modal-body .brand-title {
+  font-size: 1.35rem;
+}
+
+.auth-modal-body .auth-footer {
+  margin-top: 1.15rem;
+}

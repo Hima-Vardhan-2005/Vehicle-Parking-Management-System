@@ -1,14 +1,13 @@
 import React, { useState } from 'react';
-import LoginPage from './pages/login/LoginPage';
-import RegisterPage from './pages/register/RegisterPage';
 import ParkingFinder from './pages/parking/ParkingFinder';
 import BookingHistoryPage from './pages/history/BookingHistory';
 import LandAssessmentPage from './pages/land/LandAssessment';
 import AdminVerificationPanel from './pages/admin/AdminVerificationPanel';
+import AuthModal from './components/AuthModal';
 
 export default function App() {
-  const [currentPage, setCurrentPage] = useState('finder'); // 'finder' | 'history' | 'land' | 'admin' | 'login' | 'register'
-  const [returnPageAfterAuth, setReturnPageAfterAuth] = useState(null);
+  const [currentPage, setCurrentPage] = useState('finder'); // 'finder' | 'history' | 'land' | 'admin'
+  const [authModalMode, setAuthModalMode] = useState(null); // null | 'login' | 'register'
   const [currentUser, setCurrentUser] = useState(() => {
     try {
       const saved = localStorage.getItem('currentUser');
@@ -20,15 +19,9 @@ export default function App() {
 
   const handleLoginSuccess = (user) => {
     setCurrentUser(user);
+    setAuthModalMode(null);
     if (user?.role === 'admin') {
-      setReturnPageAfterAuth(null);
       setCurrentPage('admin');
-    } else if (returnPageAfterAuth) {
-      const target = returnPageAfterAuth;
-      setReturnPageAfterAuth(null);
-      setCurrentPage(target);
-    } else {
-      setCurrentPage('finder');
     }
   };
 
@@ -49,9 +42,9 @@ export default function App() {
       {currentPage === 'finder' && (
         <ParkingFinder
           currentUser={currentUser}
-          onNavigateBack={() => setCurrentPage('login')}
-          onNavigateToLogin={() => setCurrentPage('login')}
-          onNavigateToRegister={() => setCurrentPage('register')}
+          onNavigateBack={() => setAuthModalMode('login')}
+          onNavigateToLogin={() => setAuthModalMode('login')}
+          onNavigateToRegister={() => setAuthModalMode('register')}
           onLogout={handleLogout}
           onNavigateToHistory={() => setCurrentPage('history')}
           onNavigateToLand={() => setCurrentPage('land')}
@@ -72,14 +65,8 @@ export default function App() {
           currentUser={currentUser}
           onNavigateBack={() => setCurrentPage('finder')}
           onNavigateToFinder={() => setCurrentPage('finder')}
-          onNavigateToLogin={() => {
-            setReturnPageAfterAuth('land');
-            setCurrentPage('login');
-          }}
-          onNavigateToRegister={() => {
-            setReturnPageAfterAuth('land');
-            setCurrentPage('register');
-          }}
+          onNavigateToLogin={() => setAuthModalMode('login')}
+          onNavigateToRegister={() => setAuthModalMode('register')}
         />
       )}
 
@@ -87,31 +74,17 @@ export default function App() {
         <AdminVerificationPanel
           currentUser={currentUser}
           onNavigateBack={() => setCurrentPage('finder')}
-          onNavigateToLogin={() => setCurrentPage('login')}
+          onNavigateToLogin={() => setAuthModalMode('login')}
           onLogout={handleLogout}
         />
       )}
 
-      {currentPage === 'login' && (
-        <LoginPage
-          onNavigateToRegister={() => setCurrentPage('register')}
-          onNavigateToFinder={() => {
-            setReturnPageAfterAuth(null);
-            setCurrentPage('finder');
-          }}
-          onLoginSuccess={handleLoginSuccess}
-        />
-      )}
-
-      {currentPage === 'register' && (
-        <RegisterPage
-          onNavigateToLogin={() => setCurrentPage('login')}
-          onNavigateToFinder={() => {
-            setReturnPageAfterAuth(null);
-            setCurrentPage('finder');
-          }}
-        />
-      )}
+      <AuthModal
+        mode={authModalMode}
+        onSwitchMode={(nextMode) => setAuthModalMode(nextMode)}
+        onClose={() => setAuthModalMode(null)}
+        onLoginSuccess={handleLoginSuccess}
+      />
     </>
   );
 }
