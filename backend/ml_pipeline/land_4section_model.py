@@ -176,12 +176,20 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
     g_hsv = hsv[ground_y:, :, :]
     g_lab = lab[ground_y:, :, :]
 
-    # --- 1. Sanitation Visual Cues ---
-    # True mud/unpaved earth has earthy color (Lab a>130, b>136) COMBINED with high local texture roughness,
-    # whereas warm tungsten light on smooth concrete is uniform with low local variance.
-    g_lap = np.abs(cv2.Laplacian(g_gray, cv2.CV_32F))
+    # Identify high-gradient foreground objects (parked cars, bumpers, windshields, painted lines)
+    # so bright/smooth car panels are NOT misclassified as mud or standing water puddles.
     g_blur = cv2.GaussianBlur(g_gray.astype(np.float32), (11, 11), 0)
     local_roughness = np.abs(g_gray.astype(np.float32) - g_blur)
+    grad_x = cv2.Sobel(g_gray, cv2.CV_32F, 1, 0, ksize=3)
+    grad_y = cv2.Sobel(g_gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.hypot(grad_x, grad_y)
+    obj_boundary = ((grad_mag > 32.0) | (local_roughness > 12.0)).astype(np.uint8)
+    near_vehicle_or_line = cv2.dilate(obj_boundary, np.ones((9, 9), np.uint8)) > 0
+
+    # --- 1. Sanitation Visual Cues ---
+    # True mud/unpaved earth has earthy color (Lab a>130, b>136) COMBINED with high local texture roughness,
+    # whereas warm tungsten light on smooth concrete or a parked car is distinct.
+    g_lap = np.abs(cv2.Laplacian(g_gray, cv2.CV_32F))
     rough_mean = float(np.mean(local_roughness))
 
     # Earthy brown / muddy pixels that also exhibit rough or mottled ground texture (not smooth warm concrete)
@@ -189,7 +197,7 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
     mud_textured = earthy_color & (local_roughness > 7.5)
     mud_ratio = float(np.mean(mud_textured))
     # Also detect heavily saturated brown/green organic soil/grass patches
-    organic_soil_ratio = float(np.mean((g_hsv[:, :, 0] >= 10) & (g_hsv[:, :, 0] <= 55) & (g_hsv[:, :, 1] > 85) & (g_hsv[:, :, 2] > 35)))
+    organic_soil_ratio = float(np.mean((g_hsv[:, :, 0] >= 12) & (g_hsv[:, :, 0] <= 55) & (g_hsv[:, :, 1] > 90) & (g_hsv[:, :, 2] > 35)))
     effective_mud_ratio = min(1.0, mud_ratio * 1.4 + organic_soil_ratio * 0.65)
 
     # Smoothness of paved concrete/asphalt floor (only reliable when not pitch-dark)
@@ -227,14 +235,11 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
 
     # Penalize heavily if median luminance is dim OR dark shadows cover >30% of frame
     if dark_ratio > 0.35 or median_luma < 65.0:
-        # Low-light / night / dim indoor garage
         base_light = 34.0 + (median_luma / 65.0) * 28.0 + (p75_luma / 255.0) * 14.0 - (very_dark_ratio * 22.0)
         lighting_img_score = min(68.0, base_light)
     elif glare_ratio > 0.14 or median_luma > 205.0:
-        # Overexposed / harsh glare
         lighting_img_score = 72.0 - glare_ratio * 45.0 - max(0.0, (median_luma - 205.0) * 0.3)
     else:
-        # Well-lit daylight or bright indoor LED garage
         lighting_img_score = 92.0 - abs(median_luma - 125.0) * 0.12 - (dark_ratio * 30.0) - (glare_ratio * 30.0)
 
     light_attr = str(site_attrs.get("lighting_night_safety", ""))
@@ -248,42 +253,76 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
     lighting_score = float(np.clip(lighting_img_score, 25.0, 97.0))
 
     # --- 3. Security from Rain Visual Cues ---
-    # Distinguish indoor covered garage (horizontal ceiling/beams + ceiling light fixtures in upper 45%)
-    # vs open sky (blue or bright overcast upper band) vs open-air aerial deck vs wet puddles.
-    upper_h = max(1, int(h * 0.42))
-    upper_gray = gray[:upper_h, :]
-    upper_hsv = hsv[:upper_h, :, :]
+    # Check top sky band (top 26%) for real open sky rather than white/silver car roofs at mid-frame.
+    sky_h = max(1, int(h * 0.26))
+    sky_gray = gray[:sky_h, :]
+    sky_hsv = hsv[:sky_h, :, :]
+    sky_blur = cv2.GaussianBlur(sky_gray.astype(np.float32), (9, 9), 0)
+    sky_smooth = np.abs(sky_gray.astype(np.float32) - sky_blur) < 9.0
 
-    # Blue or overcast bright open sky
-    blue_sky_ratio = float(np.mean((upper_hsv[:, :, 0] >= 92) & (upper_hsv[:, :, 0] <= 135) & (upper_hsv[:, :, 1] > 45) & (upper_gray > 75)))
-    bright_sky_ratio = float(np.mean((upper_gray > 185) & (upper_hsv[:, :, 1] < 70)))
+    # Shaded top roof overhang (top 10% darker than ground -> garage entrance/shed roof)
+    top_edge_h = max(1, int(h * 0.10))
+    has_roof_overhang = float(np.mean(gray[:top_edge_h, :] < 105)) > 0.52
+
+    blue_sky_ratio = float(np.mean(sky_smooth & (sky_hsv[:, :, 0] >= 92) & (sky_hsv[:, :, 0] <= 135) & (sky_hsv[:, :, 1] > 45) & (sky_gray > 75)))
+    bright_sky_ratio = float(np.mean(sky_smooth & (sky_gray > 185) & (sky_hsv[:, :, 1] < 70)))
+    if has_roof_overhang:
+        bright_sky_ratio *= 0.20
     sky_exposure_ratio = float(np.clip(blue_sky_ratio + bright_sky_ratio * 0.85, 0.0, 1.0))
 
-    # Indoor ceiling fixtures: bright compact light strips/lamps (>205) embedded in darker indoor ceiling (<=85)
+    upper_h = max(1, int(h * 0.42))
+    upper_gray = gray[:upper_h, :]
     upper_bright_fixtures = float(np.mean(upper_gray > 205))
-    upper_dark_ceiling = float(np.mean(upper_gray <= 85))
+    upper_dark_ceiling = float(np.mean(upper_gray <= 95))
+    upper_shaded_ceiling = float(np.mean(gray[:max(1, int(h * 0.24)), :] < 130))
+    ceiling_darker_than_floor = float(np.mean(gray[:max(1, int(h * 0.18)), :])) < (float(np.mean(g_gray)) * 0.90)
 
-    # Covered garage indicator: visible ceiling lights embedded in a shadowed indoor ceiling without open sky
+    # Covered garage / shed indicator: ceiling lights in shaded ceiling OR roof overhang blocking sky
     is_indoor_covered = (
-        0.004 <= upper_bright_fixtures <= 0.18
-        and upper_dark_ceiling > 0.35
-        and sky_exposure_ratio < 0.22
+        (
+            0.003 <= upper_bright_fixtures <= 0.22
+            and upper_dark_ceiling > 0.30
+            and sky_exposure_ratio < 0.22
+        )
+        or (
+            has_roof_overhang
+            and ceiling_darker_than_floor
+            and sky_exposure_ratio < 0.16
+            and avg_luma > 34.0
+            and effective_mud_ratio < 0.12
+        )
+        or (
+            upper_shaded_ceiling > 0.65
+            and sky_exposure_ratio < 0.08
+            and avg_luma > 38.0
+            and effective_mud_ratio < 0.10
+        )
     )
     canopy_cover_pct = 85.0 if is_indoor_covered else max(0.0, min(40.0, (1.0 - sky_exposure_ratio) * 28.0 - 8.0))
 
-    # Puddle / standing water specular glints on ground
-    puddle_glint_ratio = float(np.mean((g_gray > 210) & (g_hsv[:, :, 1] < 38)))
+    # Puddle glint ONLY on smooth flat un-bounded horizontal sheets (excludes white cars, bay lines, highlights)
+    flat_puddle_mask = (
+        (g_gray > 185)
+        & (g_gray < 245)
+        & (g_hsv[:, :, 1] < 32)
+        & (local_roughness < 5.5)
+        & (g_lap < 10.0)
+        & (~near_vehicle_or_line)
+    )
+    puddle_glint_ratio = float(np.mean(flat_puddle_mask))
+    if is_indoor_covered:
+        # Smooth concrete reflections inside a roofed garage are not rain puddles
+        puddle_glint_ratio *= 0.25
 
     if is_indoor_covered:
-        rain_img_score = 88.0 - (puddle_glint_ratio * 25.0) - (effective_mud_ratio * 20.0)
+        rain_img_score = 89.0 - (puddle_glint_ratio * 20.0) - (effective_mud_ratio * 20.0)
     elif dark_ratio > 0.70 and upper_bright_fixtures < 0.002:
-        # Pitch-dark open lot without indoor lighting fixtures
         rain_img_score = 46.0 - (effective_mud_ratio * 20.0)
     else:
         rain_img_score = (
-            62.0
+            64.0
             - (sky_exposure_ratio * 24.0)
-            - (puddle_glint_ratio * 30.0)
+            - (puddle_glint_ratio * 28.0)
             - (effective_mud_ratio * 26.0)
         )
 
@@ -356,10 +395,86 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
     }
 
 
+def _draw_parked_vehicle(img: np.ndarray, cx: int, cy: int, car_w: int, car_h: int, color_bgr: Tuple[int, int, int], rng: np.random.Generator) -> None:
+    """Renders a realistic parked car (body, cabin glass, wheels, lights, drop shadow) onto a scene."""
+    x1, y1 = max(2, cx - car_w // 2), max(2, cy - car_h // 2)
+    x2, y2 = min(img.shape[1] - 2, cx + car_w // 2), min(img.shape[0] - 2, cy + car_h // 2)
+    if x2 - x1 < 14 or y2 - y1 < 12:
+        return
+
+    # Under-car ground shadow
+    cv2.ellipse(img, (cx, y2 - 2), (max(6, int((x2 - x1) * 0.52)), max(3, int((y2 - y1) * 0.14))), 0, 0, 360, (18, 20, 24), -1)
+
+    # Tires
+    tire_w = max(3, int((x2 - x1) * 0.14))
+    tire_h = max(4, int((y2 - y1) * 0.22))
+    cv2.rectangle(img, (x1 + 2, y2 - tire_h), (x1 + 2 + tire_w, y2), (22, 22, 26), -1)
+    cv2.rectangle(img, (x2 - 2 - tire_w, y2 - tire_h), (x2 - 2, y2), (22, 22, 26), -1)
+
+    # Lower body bumper & hood
+    body_top = y1 + int((y2 - y1) * 0.34)
+    cv2.rectangle(img, (x1, body_top), (x2, y2 - max(2, tire_h // 2)), color_bgr, -1)
+    cv2.rectangle(img, (x1, body_top), (x2, y2 - max(2, tire_h // 2)), (40, 42, 46), 1)
+
+    # Cabin & windshield trapezoid
+    inset = max(3, int((x2 - x1) * 0.13))
+    pts = np.array([
+        [x1 + inset, y1],
+        [x2 - inset, y1],
+        [x2 - 2, body_top],
+        [x1 + 2, body_top],
+    ], dtype=np.int32)
+    cv2.fillPoly(img, [pts], color_bgr)
+    win_pts = np.array([
+        [x1 + inset + 2, y1 + 3],
+        [x2 - inset - 2, y1 + 3],
+        [x2 - 5, body_top - 2],
+        [x1 + 5, body_top - 2],
+    ], dtype=np.int32)
+    cv2.fillPoly(img, [win_pts], (38, 44, 54))
+
+    # Headlights / taillights
+    ly = body_top + max(3, int((y2 - body_top) * 0.35))
+    lh = max(3, int((y2 - body_top) * 0.22))
+    lw = max(4, int((x2 - x1) * 0.15))
+    lamp_col = (210, 235, 255) if rng.random() > 0.45 else (50, 55, 215)
+    cv2.rectangle(img, (x1 + 2, ly), (x1 + 2 + lw, ly + lh), lamp_col, -1)
+    cv2.rectangle(img, (x2 - 2 - lw, ly), (x2 - 2, ly + lh), lamp_col, -1)
+
+
+def _add_scene_cars(img: np.ndarray, floor_y: int, rng: np.random.Generator, count_range: Tuple[int, int] = (1, 3)) -> None:
+    """Places 1-3 parked cars cleanly on the parking floor (including white/silver/dark cars)."""
+    H, W = img.shape[:2]
+    car_palette = [
+        (235, 238, 240),  # White car
+        (188, 192, 198),  # Silver car
+        (60, 64, 70),     # Dark grey car
+        (28, 30, 34),     # Black car
+        (42, 46, 178),    # Red car
+        (165, 92, 42),    # Blue car
+    ]
+    n_cars = int(rng.integers(count_range[0], count_range[1] + 1))
+    slot_w = W // max(1, n_cars)
+    for idx in range(n_cars):
+        col = car_palette[int(rng.integers(0, len(car_palette)))]
+        if n_cars == 1:
+            cw = int(rng.integers(int(W * 0.36), int(W * 0.56)))
+            ch = int(rng.integers(int(H * 0.28), int(H * 0.44)))
+            cx = int(rng.integers(cw // 2 + 12, max(cw // 2 + 14, W - cw // 2 - 12)))
+            cy = int(rng.integers(max(floor_y + 18, int(H * 0.56)), H - ch // 2 - 6))
+        else:
+            cw = int(rng.integers(max(24, int(slot_w * 0.58)), max(30, int(slot_w * 0.85))))
+            ch = int(rng.integers(32, max(38, int((H - floor_y) * 0.52))))
+            cx = idx * slot_w + slot_w // 2 + int(rng.integers(-6, 7))
+            cy = int(rng.integers(max(floor_y + 20, int(H * 0.62)), max(floor_y + 24, H - ch // 2 - 6)))
+        _draw_parked_vehicle(img, cx, cy, cw, ch, col, rng)
+
+
 def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int = 18) -> List[Tuple[np.ndarray, Dict[str, Any]]]:
     """
     Generates diverse, physically realistic parking lot training scenes covering conditions
-    across 6 categories so the neural network calibrates all 4 output heads accurately.
+    across 6 categories — including parked cars in both covered garages and open lots —
+    so the neural network does NOT confuse parked vehicles with rain damage or poor shelter.
     """
     samples: List[Tuple[np.ndarray, Dict[str, Any]]] = []
     H, W = 192, 192
@@ -368,84 +483,111 @@ def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int =
     for _ in range(per_class):
         img = np.zeros((H, W, 3), dtype=np.uint8)
         sky_val = int(rng.integers(185, 235))
-        img[:58, :] = (sky_val, sky_val - 6, sky_val - 14)
+        img[:50, :] = (sky_val, sky_val - 6, sky_val - 14)
         base_b, base_g, base_r = int(rng.integers(25, 55)), int(rng.integers(58, 96)), int(rng.integers(92, 148))
-        ground = np.full((H - 58, W, 3), (base_b, base_g, base_r), dtype=np.int16)
-        noise = rng.integers(-28, 28, (H - 58, W, 3))
+        ground = np.full((H - 50, W, 3), (base_b, base_g, base_r), dtype=np.int16)
+        noise = rng.integers(-28, 28, (H - 50, W, 3))
         ground = np.clip(ground + noise, 0, 255).astype(np.uint8)
         for _p in range(int(rng.integers(2, 5))):
-            cx, cy = int(rng.integers(20, W - 20)), int(rng.integers(20, H - 70))
-            cv2.ellipse(ground, (cx, cy), (int(rng.integers(10, 32)), int(rng.integers(4, 12))), 0, 0, 360, (175, 180, 185), -1)
-        img[58:, :] = ground
+            cx, cy = int(rng.integers(20, W - 20)), int(rng.integers(20, H - 62))
+            cv2.ellipse(ground, (cx, cy), (int(rng.integers(12, 34)), int(rng.integers(4, 12))), 0, 0, 360, (112, 118, 126), -1)
+        img[50:, :] = ground
+        if rng.random() < 0.50:
+            _add_scene_cars(img, 70, rng, count_range=(1, 2))
         attrs = {"category": "open_muddy_unpaved", "surface_condition": "Unpaved / Mud Ground", "water_drainage": "Needs Drainage Upgrade", "lighting_night_safety": "Moderate Streetlight", "security_fencing": "Open Boundary"}
         samples.append((img, attrs))
 
     # 2. Pitch-Dark / Poorly Lit Open Lots (Low Lighting, Uncovered Rain Risk)
     for _ in range(per_class):
-        base = int(rng.integers(10, 38))
+        base = int(rng.integers(10, 36))
         img = np.full((H, W, 3), base, dtype=np.int16)
         img = np.clip(img + rng.integers(-6, 9, (H, W, 3)), 0, 255).astype(np.uint8)
         if rng.random() > 0.35:
-            cv2.circle(img, (int(rng.integers(25, W - 25)), int(rng.integers(18, 65))), int(rng.integers(6, 14)), (180, 200, 220), -1)
-            img = cv2.GaussianBlur(img, (11, 11), 0)
+            cv2.circle(img, (int(rng.integers(25, W - 25)), int(rng.integers(14, 52))), int(rng.integers(6, 12)), (180, 200, 220), -1)
+            img = cv2.GaussianBlur(img, (9, 9), 0)
+        if rng.random() < 0.55:
+            _add_scene_cars(img, 76, rng, count_range=(1, 2))
+            img = cv2.convertScaleAbs(img, alpha=0.55, beta=-6)
         attrs = {"category": "open_dark_night", "surface_condition": "Asphalt", "lighting_night_safety": "Dark / No Lighting", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}
         samples.append((img, attrs))
 
-    # 3. Covered Indoor Well-Lit Clean Garages (High Sanitation, High Lighting, High Rain Security)
+    # 3. Covered Indoor Well-Lit Clean Garages & Roofed Sheds (High Sanitation, High Lighting, High Rain Security)
     for _ in range(per_class):
-        floor_shade = int(rng.integers(95, 130))
+        floor_shade = int(rng.integers(92, 138))
         img = np.full((H, W, 3), (floor_shade, floor_shade + 3, floor_shade + 5), dtype=np.uint8)
-        ceil_shade = int(rng.integers(45, 75))
-        img[:72, :] = (ceil_shade, ceil_shade + 2, ceil_shade + 4)
-        cv2.line(img, (0, 72), (W, 72), (35, 38, 40), 3)
+        ceil_shade = int(rng.integers(40, 88))
+        ceil_h = int(rng.integers(58, 76))
+        img[:ceil_h, :] = (ceil_shade, ceil_shade + 2, ceil_shade + 4)
+        # Roof structural beams & corrugated ceiling ribs
+        cv2.line(img, (0, ceil_h), (W, ceil_h), (30, 32, 36), 3)
+        for ry in range(10, ceil_h - 6, int(rng.integers(12, 20))):
+            cv2.line(img, (0, ry), (W, ry), (max(15, ceil_shade - 14), max(15, ceil_shade - 12), max(15, ceil_shade - 10)), 1)
+        # Vertical support pillars
+        if rng.random() > 0.30:
+            for px in (int(rng.integers(10, 26)), W - int(rng.integers(18, 34))):
+                cv2.rectangle(img, (px, ceil_h), (px + 10, H - 18), (ceil_shade + 18, ceil_shade + 20, ceil_shade + 22), -1)
+        # Ceiling LED lights
         for lx in range(int(rng.integers(18, 32)), W - 20, 46):
-            cv2.rectangle(img, (lx, 22), (lx + 22, 31), (242, 248, 255), -1)
+            cv2.rectangle(img, (lx, 20), (lx + 22, 29), (242, 248, 255), -1)
         for bx in range(int(rng.integers(22, 38)), W - 20, 44):
-            cv2.line(img, (bx, 92), (bx, H - 8), (220, 220, 220), 2)
+            cv2.line(img, (bx, ceil_h + 18), (bx, H - 8), (220, 220, 220), 2)
+        if rng.random() < 0.78:
+            _add_scene_cars(img, ceil_h + 8, rng, count_range=(1, 3))
         attrs = {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}
         samples.append((img, attrs))
 
-    # 4. Covered Dimly-Lit Indoor Garages (Clean Concrete, Dim Lighting, High Rain Security)
+    # 4. Covered Dimly-Lit Indoor Garages / Carports (Clean Concrete, Dim Lighting, High Rain Security)
     for _ in range(per_class):
-        floor_shade = int(rng.integers(32, 56))
+        floor_shade = int(rng.integers(50, 76))
         img = np.full((H, W, 3), (floor_shade, floor_shade + 4, floor_shade + 8), dtype=np.uint8)
-        img[:74, :] = (16, 18, 20)
-        for lx in range(int(rng.integers(20, 40)), W - 25, 68):
-            cv2.rectangle(img, (lx, 48), (lx + 18, 54), (215, 220, 225), -1)
+        ceil_h = int(rng.integers(58, 72))
+        img[:ceil_h, :] = (22, 24, 28)
+        cv2.line(img, (0, ceil_h), (W, ceil_h), (12, 14, 16), 3)
+        for lx in range(int(rng.integers(20, 40)), W - 25, 60):
+            cv2.rectangle(img, (lx, 40), (lx + 20, 47), (220, 226, 232), -1)
         for bx in range(28, W - 20, 50):
-            cv2.line(img, (bx, 98), (bx, H - 10), (95, 95, 95), 2)
+            cv2.line(img, (bx, ceil_h + 20), (bx, H - 10), (105, 105, 105), 2)
+        if rng.random() < 0.78:
+            _add_scene_cars(img, ceil_h + 10, rng, count_range=(1, 2))
+            img = cv2.convertScaleAbs(img, alpha=0.88, beta=-2)
         attrs = {"category": "covered_dim_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Dark / No Lighting", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}
         samples.append((img, attrs))
 
     # 5. Open-Air Clean Concrete Lot Under Clear Sky (High Sanitation, High Lighting, Open Rain Exposure)
     for _ in range(per_class):
-        con_val = int(rng.integers(130, 162))
+        con_val = int(rng.integers(126, 160))
         img = np.full((H, W, 3), (con_val, con_val + 2, con_val + 4), dtype=np.uint8)
         sky_b = int(rng.integers(205, 238))
-        img[:66, :] = (sky_b, int(sky_b * 0.78), int(sky_b * 0.52))
-        noise = rng.integers(-6, 7, (H - 66, W, 3))
-        img[66:, :] = np.clip(img[66:, :].astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        sky_h = int(rng.integers(44, 58))
+        img[:sky_h, :] = (sky_b, int(sky_b * 0.78), int(sky_b * 0.52))
+        noise = rng.integers(-6, 7, (H - sky_h, W, 3))
+        img[sky_h:, :] = np.clip(img[sky_h:, :].astype(np.int16) + noise, 0, 255).astype(np.uint8)
         for bx in range(25, W - 20, 38):
-            cv2.line(img, (bx, 80), (bx, H - 8), (235, 235, 235), 2)
+            cv2.line(img, (bx, sky_h + 14), (bx, H - 8), (235, 235, 235), 2)
+        if rng.random() < 0.72:
+            _add_scene_cars(img, sky_h + 20, rng, count_range=(1, 3))
         attrs = {"category": "open_paved_daylight", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}
         samples.append((img, attrs))
 
     # 6. Rainy / Flooded Open Lot (Wet Puddles, Overcast Sky, Low Rain Security)
     for _ in range(per_class):
         img = np.zeros((H, W, 3), dtype=np.uint8)
-        ov_sky = int(rng.integers(165, 210))
-        img[:62, :] = (ov_sky + 10, ov_sky + 5, ov_sky)
-        asph = int(rng.integers(68, 96))
-        ground = np.full((H - 62, W, 3), (asph + 4, asph + 2, asph), dtype=np.int16)
-        ground = np.clip(ground + rng.integers(-10, 10, (H - 62, W, 3)), 0, 255).astype(np.uint8)
-        # Large reflective water puddles & rain streaks
+        ov_sky = int(rng.integers(194, 228))
+        sky_h = int(rng.integers(46, 58))
+        img[:sky_h, :] = (ov_sky + 10, ov_sky + 5, ov_sky)
+        asph = int(rng.integers(64, 90))
+        ground = np.full((H - sky_h, W, 3), (asph + 4, asph + 2, asph), dtype=np.int16)
+        ground = np.clip(ground + rng.integers(-8, 8, (H - sky_h, W, 3)), 0, 255).astype(np.uint8)
+        # Flat wet bluish-grey puddles on darkened asphalt
         for _p in range(int(rng.integers(4, 8))):
-            cx, cy = int(rng.integers(18, W - 18)), int(rng.integers(16, H - 72))
-            cv2.ellipse(ground, (cx, cy), (int(rng.integers(18, 42)), int(rng.integers(6, 15))), 0, 0, 360, (218, 222, 228), -1)
-        img[62:, :] = ground
-        for _r in range(30):
+            cx, cy = int(rng.integers(22, W - 22)), int(rng.integers(16, H - sky_h - 14))
+            cv2.ellipse(ground, (cx, cy), (int(rng.integers(20, 44)), int(rng.integers(6, 12))), 0, 0, 360, (198, 204, 212), -1)
+        img[sky_h:, :] = ground
+        if rng.random() < 0.65:
+            _add_scene_cars(img, sky_h + 22, rng, count_range=(1, 2))
+        for _r in range(28):
             rx, ry = int(rng.integers(0, W - 6)), int(rng.integers(0, H - 15))
-            cv2.line(img, (rx, ry), (rx - 3, ry + 11), (200, 210, 220), 1)
+            cv2.line(img, (rx, ry), (rx - 3, ry + 11), (195, 205, 218), 1)
         attrs = {"category": "rainy_flooded_open", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}
         samples.append((img, attrs))
 
@@ -568,19 +710,27 @@ class Land4SectionEvaluator:
         test_items: List[Tuple[np.ndarray, Dict[str, Any]]] = []
 
         real_labeled = [
-            ("lot_day_1.jpg", {"category": "open_paved_daylight", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage"}),
+            ("lot_day_1.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
             ("lot_day_2.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
-            ("lot_empty_1.jpg", {"category": "covered_dim_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Dark / No Lighting", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
+            ("lot_bright_sun.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
+            ("lot_night_1.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
+            ("lot_empty_1.jpg", {"category": "open_muddy_unpaved", "surface_condition": "Unpaved / Mud Ground", "lighting_night_safety": "Dark / No Lighting", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}),
+            ("lot_night_2.jpg", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
         ]
         for fname, attrs in real_labeled:
             p = os.path.join(DATASETS_DIR, fname)
             if os.path.exists(p):
                 im = cv2.imread(p)
                 if im is not None:
-                    variants = _random_aug_variants(im, 40, rng)
-                    for v in variants[:37]:
+                    variants = _random_aug_variants(im, 45, rng)
+                    # Add covered-garage views with extra parked vehicles so CNN learns cars do not lower rain security
+                    if attrs.get("category") == "covered_clean_garage":
+                        for idx_v in range(len(variants)):
+                            if idx_v % 2 == 1:
+                                _add_scene_cars(variants[idx_v], 88, rng, count_range=(1, 2))
+                    for v in variants[:40]:
                         train_items.append((v, attrs))
-                    for v in variants[37:]:
+                    for v in variants[40:]:
                         test_items.append((v, attrs))
 
         # 290 frames from lighting_analysis -> 265 train + 25 test
