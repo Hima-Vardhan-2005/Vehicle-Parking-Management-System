@@ -1,0 +1,27 @@
+{
+  "total_images_trained": 10003,
+  "last_training_loss": 0.1485,
+  "last_trained_at": "2026-12-01T06:59:11Z",
+  "pretrained_samples": 10000,
+  "architecture": "MobileNetV2 + LayerNorm 4-Head CNN",
+  "mae_per_section": {
+    "sanitation": 1.7,
+    "lighting": 3.26,
+    "security_from_rain": 1.8,
+    "other": 1.14
+  },
+  "val_samples": 72,
+  "test_samples": 400,
+  "test_mae_per_section": {
+    "sanitation": 1.17,
+    "lighting": 2.79,
+    "security_from_rain": 1.52,
+    "other": 0.65
+  },
+  "test_acc_per_section": {
+    "sanitation": 97.25,
+    "lighting": 96.0,
+    "security_from_rain": 99.75,
+    "other": 99.25
+  }
+}

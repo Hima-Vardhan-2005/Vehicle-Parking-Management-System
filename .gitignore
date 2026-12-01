@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Build outputs
+frontend/dist/
+frontend/dist-ssr/
+frontend/.vite-temp/
+
+# Databases & local env
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.local
+backend/instance/
+
+# Large generated ML datasets & training run artifacts
+backend/ml_pipeline/datasets/land_4section/
+backend/ml_pipeline/datasets/yolo_parking/
+backend/ml_pipeline/datasets/unet_segmentation/
+backend/ml_pipeline/datasets/lighting_analysis/
+backend/ml_pipeline/datasets/carPark.mp4
+backend/ml_pipeline/datasets/CarParkPos
+backend/ml_pipeline/models/yolo_parking_run/
+
+# Logs & Editor files
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
