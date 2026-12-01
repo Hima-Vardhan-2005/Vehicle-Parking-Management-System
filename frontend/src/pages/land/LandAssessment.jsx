@@ -24,6 +24,7 @@ import {
 import {
   submitLandAssessmentApi,
   trainLandImageModelApi,
+  validateLandImageApi,
   submitLandVerificationApi
 } from '../../services/parkingService';
 import './LandAssessment.css';
@@ -60,6 +61,9 @@ export default function LandAssessmentPage({
   const [imagePreview, setImagePreview] = useState(null);
   const [areaEdited, setAreaEdited] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [validatingImage, setValidatingImage] = useState(false);
+  const [invalidImageAlert, setInvalidImageAlert] = useState(null);
+  const uploadSeqRef = useRef(0);
   const [assessmentResult, setAssessmentResult] = useState(() => {
     try {
       const saved = sessionStorage.getItem('pendingLandAssessment');
@@ -135,22 +139,52 @@ export default function LandAssessmentPage({
       return;
     }
     setErrorMsg('');
+    setInvalidImageAlert(null);
     trainedOnUploadRef.current = false;
+    const seq = ++uploadSeqRef.current;
 
     const reader = new FileReader();
-    reader.onloadend = () => {
+    reader.onloadend = async () => {
+      if (uploadSeqRef.current !== seq) return;
       const dataUrl = reader.result;
       setImagePreview(dataUrl);
-      // Silently adapt the 4-section model in background when image is uploaded
-      trainLandImageModelApi({
-        image_data: dataUrl,
-        epochs: 5,
-        hill_slope_angle: formData.hill_slope_angle
-      })
-        .then(() => {
-          trainedOnUploadRef.current = true;
+
+      try {
+        setValidatingImage(true);
+        const validation = await validateLandImageApi(dataUrl);
+        if (uploadSeqRef.current !== seq) return;
+
+        if (!validation.is_parking_space) {
+          const reason =
+            validation.reason ||
+            'Uploaded image does not appear to be a parking space or land plot.';
+          setInvalidImageAlert({
+            subject: validation.detected_subject || 'Non-Parking Image',
+            reason
+          });
+          setErrorMsg(reason);
+          return;
+        }
+
+        // Valid parking space/land image: adapt 4-section model softly in background
+        trainLandImageModelApi({
+          image_data: dataUrl,
+          epochs: 5,
+          hill_slope_angle: formData.hill_slope_angle
         })
-        .catch(() => {});
+          .then(() => {
+            if (uploadSeqRef.current === seq) {
+              trainedOnUploadRef.current = true;
+            }
+          })
+          .catch(() => {});
+      } catch {
+        // Fallback: server will validate on submit if preflight call could not complete
+      } finally {
+        if (uploadSeqRef.current === seq) {
+          setValidatingImage(false);
+        }
+      }
     };
     reader.readAsDataURL(file);
   };
@@ -159,6 +193,14 @@ export default function LandAssessmentPage({
     e.preventDefault();
     if (!imagePreview) {
       setErrorMsg('Please upload a parking plot photo.');
+      return;
+    }
+    if (validatingImage) {
+      setErrorMsg('Checking uploaded image... please wait a moment.');
+      return;
+    }
+    if (invalidImageAlert) {
+      setErrorMsg(invalidImageAlert.reason);
       return;
     }
 
@@ -179,16 +221,27 @@ export default function LandAssessmentPage({
       const res = await submitLandAssessmentApi(payload);
       setAssessmentResult(res.assessment);
     } catch (err) {
-      setErrorMsg(err.message || 'Failed to analyze land feasibility');
+      const msg = err.message || 'Failed to analyze land feasibility';
+      setErrorMsg(msg);
+      if (err.status === 422) {
+        setInvalidImageAlert({
+          subject: 'Not a Parking Space',
+          reason: msg
+        });
+      }
     } finally {
       setAnalyzing(false);
     }
   };
 
   const resetForm = () => {
+    uploadSeqRef.current += 1;
     setAssessmentResult(null);
     setImagePreview(null);
     setAreaEdited(false);
+    setInvalidImageAlert(null);
+    setValidatingImage(false);
+    setErrorMsg('');
     setVerifyFeedback({ type: '', message: '' });
     trainedOnUploadRef.current = false;
   };
@@ -291,12 +344,24 @@ export default function LandAssessmentPage({
             </p>
 
             <div
-              className={`upload-dropzone ${imagePreview ? 'has-image' : ''}`}
+              className={`upload-dropzone ${imagePreview ? 'has-image' : ''} ${invalidImageAlert ? 'is-invalid' : ''}`}
               onClick={() => fileInputRef.current?.click()}
             >
               {imagePreview ? (
                 <div className="preview-wrapper">
                   <img src={imagePreview} alt="Land preview" className="land-preview-img" />
+                  {validatingImage && (
+                    <div className="upload-checking-pill">
+                      <Sparkles size={14} />
+                      <span>Verifying parking space...</span>
+                    </div>
+                  )}
+                  {invalidImageAlert && (
+                    <div className="invalid-image-badge">
+                      <AlertTriangle size={16} />
+                      <span>Not a Parking Space ({invalidImageAlert.subject})</span>
+                    </div>
+                  )}
                   <div className="preview-overlay">
                     <UploadCloud size={24} />
                     <span>Click to Change Photo</span>
@@ -322,6 +387,16 @@ export default function LandAssessmentPage({
                 style={{ display: 'none' }}
               />
             </div>
+
+            {invalidImageAlert && (
+              <div className="non-parking-alert-banner" role="alert">
+                <AlertTriangle size={18} />
+                <div>
+                  <strong>Not a valid parking space image.</strong>{' '}
+                  <span>{invalidImageAlert.reason}</span>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Right Column: Area & Inclination Only */}
@@ -363,15 +438,27 @@ export default function LandAssessmentPage({
             </div>
 
             {errorMsg && (
-              <div className="error-alert">
+              <div className="error-alert" role="alert">
                 <AlertTriangle size={18} />
                 <span>{errorMsg}</span>
               </div>
             )}
 
-            <button type="submit" className="analyze-submit-btn" disabled={analyzing}>
+            <button
+              type="submit"
+              className="analyze-submit-btn"
+              disabled={analyzing || validatingImage || Boolean(invalidImageAlert)}
+            >
               <Sparkles size={18} />
-              <span>{analyzing ? 'Evaluating Image & Capacity...' : 'Check Feasibility & Rent Potential'}</span>
+              <span>
+                {analyzing
+                  ? 'Evaluating Image & Capacity...'
+                  : validatingImage
+                    ? 'Verifying Parking Space Image...'
+                    : invalidImageAlert
+                      ? 'Upload a Valid Parking Space to Continue'
+                      : 'Check Feasibility & Rent Potential'}
+              </span>
             </button>
           </div>
         </form>

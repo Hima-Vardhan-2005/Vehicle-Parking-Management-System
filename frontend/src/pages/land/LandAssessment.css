@@ -132,6 +132,66 @@
   background: #eff6ff;
 }
 
+.upload-dropzone.is-invalid {
+  border-color: #dc2626;
+  background: #fef2f2;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.14);
+}
+
+.upload-checking-pill {
+  position: absolute;
+  top: 0.75rem;
+  left: 0.75rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.7rem;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.82);
+  color: #f8fafc;
+  font-size: 0.78rem;
+  font-weight: 600;
+  z-index: 2;
+}
+
+.invalid-image-badge {
+  position: absolute;
+  top: 0.75rem;
+  left: 0.75rem;
+  right: 0.75rem;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.75rem;
+  border-radius: 8px;
+  background: rgba(185, 28, 28, 0.94);
+  color: #ffffff;
+  font-size: 0.8rem;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(153, 27, 27, 0.35);
+  z-index: 2;
+}
+
+.non-parking-alert-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  background: #fef2f2;
+  border: 1px solid #f87171;
+  color: #991b1b;
+  padding: 0.85rem 1rem;
+  border-radius: var(--radius-md);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  margin-top: 0.75rem;
+}
+
+.non-parking-alert-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #dc2626;
+}
+
 .dropzone-placeholder {
   display: flex;
   flex-direction: column;
@@ -312,9 +372,16 @@
   margin-top: 0.5rem;
 }
 
-.analyze-submit-btn:hover {
+.analyze-submit-btn:hover:not(:disabled) {
   background: #1d4ed8;
   border-color: #1d4ed8;
+}
+
+.analyze-submit-btn:disabled {
+  background: #94a3b8;
+  border-color: #94a3b8;
+  cursor: not-allowed;
+  opacity: 0.85;
 }
 
 /* Assessment Result Report Styles */

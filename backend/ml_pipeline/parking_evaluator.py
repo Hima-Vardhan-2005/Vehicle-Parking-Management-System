@@ -125,7 +125,7 @@ class ParkingSpaceEvaluator:
         except Exception as e:
             print(f"[AI Evaluator] Warning: could not load YOLO: {e}")
 
-        # 4. Load 10,000-Image Trained 4-Section Land Evaluator (Sanitation, Lighting, Security from Rain, Other)
+        # 4. Load 170k-Image Trained 4-Section Land Evaluator (Sanitation, Lighting, Security from Rain, Other)
         self.four_section_evaluator = None
         try:
             from ml_pipeline.land_4section_model import Land4SectionEvaluator
@@ -134,11 +134,288 @@ class ParkingSpaceEvaluator:
         except Exception as e:
             print(f"[AI Evaluator] Warning: could not load 4-Section Land Evaluator: {e}")
 
+        # 5. Lightweight MobileNetV2 ImageNet classifier for non-parking semantic rejection (documents, food, pets, interiors)
+        self.imagenet_clf = None
+        self.imagenet_categories = []
+        try:
+            from torchvision import models as tv_models
+            weights = tv_models.MobileNet_V2_Weights.DEFAULT
+            self.imagenet_categories = list(weights.meta.get("categories", []))
+            self.imagenet_clf = tv_models.mobilenet_v2(weights=weights).to(self.device)
+            self.imagenet_clf.eval()
+        except Exception as e:
+            print(f"[AI Evaluator] Notice: ImageNet guard unavailable: {e}")
+
     @classmethod
     def get_instance(cls):
         if cls._instance is None:
             cls._instance = ParkingSpaceEvaluator()
         return cls._instance
+
+    def _decode_image_input(self, img_input):
+        """Decodes numpy array, file path, data URL base64, or HTTP URL to BGR image without fallback masking."""
+        if isinstance(img_input, np.ndarray) and img_input.size > 0:
+            return img_input, True
+        if isinstance(img_input, str):
+            img_input_clean = img_input.strip()
+            if img_input_clean.startswith("data:image"):
+                try:
+                    payload = img_input_clean.split(",", 1)[1] if "," in img_input_clean else img_input_clean
+                    img_data = base64.b64decode(payload)
+                    nparr = np.frombuffer(img_data, np.uint8)
+                    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                    return img, img is not None
+                except Exception as e:
+                    print(f"[AI Evaluator] Base64 decode error: {e}")
+                    return None, False
+            elif img_input_clean.startswith("http://") or img_input_clean.startswith("https://"):
+                try:
+                    import urllib.request
+                    req = urllib.request.Request(img_input_clean, headers={'User-Agent': 'Mozilla/5.0'})
+                    with urllib.request.urlopen(req, timeout=12) as response:
+                        img_bytes = response.read()
+                        nparr = np.frombuffer(img_bytes, np.uint8)
+                        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                        return img, img is not None
+                except Exception as e:
+                    print(f"[AI Evaluator] URL fetch error ({img_input_clean}): {e}")
+                    return None, False
+            elif os.path.exists(img_input_clean):
+                img = cv2.imread(img_input_clean)
+                return img, img is not None
+        return None, False
+
+    def validate_parking_space_image(self, img_input) -> Dict[str, Any]:
+        """
+        Verifies whether an uploaded image represents a parking space, garage, driveway, or land plot.
+        Rejects portraits/selfies, animals, food, indoor home/office rooms, blank images, and screenshots.
+        """
+        img, decoded_ok = self._decode_image_input(img_input)
+        if not decoded_ok or img is None:
+            return {
+                "is_parking_space": False,
+                "confidence": 99.0,
+                "detected_subject": "Unreadable Image",
+                "reason": "The uploaded file could not be read as a valid image. Please upload a clear JPG or PNG photo of a parking space or land plot.",
+                "vehicles_found": 0,
+                "non_parking_objects": [],
+            }
+
+        H, W = img.shape[:2]
+        if min(H, W) < 32:
+            return {
+                "is_parking_space": False,
+                "confidence": 98.0,
+                "detected_subject": "Image Too Small",
+                "reason": "Image resolution is too small. Please upload a clear photo of your parking space or land plot.",
+                "vehicles_found": 0,
+                "non_parking_objects": [],
+            }
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        std_luma = float(np.std(gray))
+        pct_pure_white = float(np.mean(gray >= 246))
+        if std_luma < 8.5:
+            return {
+                "is_parking_space": False,
+                "confidence": 97.0,
+                "detected_subject": "Blank / Solid Image",
+                "reason": "The uploaded image appears blank or solid-colored rather than a parking space or land plot. Please upload an actual site photo.",
+                "vehicles_found": 0,
+                "non_parking_objects": [],
+            }
+
+        # Check exact flat digital color blocks (distinguishes UI screenshots/documents from real photos with camera grain)
+        sm = cv2.resize(img, (192, 192))
+        sm_gray = cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY)
+        non_dark_mask = sm_gray.reshape(-1) >= 28
+        if int(np.sum(non_dark_mask)) > sm_gray.size * 0.25:
+            q = (sm.reshape(-1, 3)[non_dark_mask] // 2).astype(np.int32)
+            packed = (q[:, 0] << 14) | (q[:, 1] << 7) | q[:, 2]
+            _, counts = np.unique(packed, return_counts=True)
+            counts.sort()
+            non_dark_top3_exact = float(np.sum(counts[-3:])) / max(1, int(np.sum(non_dark_mask)))
+        else:
+            non_dark_top3_exact = 0.0
+
+        # Run COCO YOLOv8n detector for vehicles vs prominent non-parking objects
+        vehicle_classes = {"car", "truck", "bus", "motorcycle"}
+        non_parking_coco_map = {
+            "person": "Person / Portrait",
+            "bird": "Animal", "cat": "Animal", "dog": "Animal", "horse": "Animal",
+            "sheep": "Animal", "cow": "Animal", "bear": "Animal", "elephant": "Animal",
+            "zebra": "Animal", "giraffe": "Animal",
+            "banana": "Food / Drink", "apple": "Food / Drink", "sandwich": "Food / Drink",
+            "orange": "Food / Drink", "broccoli": "Food / Drink", "carrot": "Food / Drink",
+            "hot dog": "Food / Drink", "pizza": "Food / Drink", "donut": "Food / Drink",
+            "cake": "Food / Drink", "bottle": "Food / Drink", "wine glass": "Food / Drink",
+            "cup": "Food / Drink", "fork": "Food / Drink", "knife": "Food / Drink",
+            "spoon": "Food / Drink", "bowl": "Food / Drink",
+            "refrigerator": "Kitchen / Indoor Appliance", "microwave": "Kitchen / Indoor Appliance",
+            "oven": "Kitchen / Indoor Appliance", "toaster": "Kitchen / Indoor Appliance",
+            "sink": "Indoor Room / Bathroom", "toilet": "Indoor Room / Bathroom",
+            "bed": "Indoor Bedroom / Furniture", "couch": "Indoor Living Room / Furniture",
+            "dining table": "Indoor Room / Dining", "chair": "Indoor Furniture",
+            "tv": "Screen / Electronics", "laptop": "Laptop / Electronics",
+            "mouse": "Electronics", "keyboard": "Electronics", "remote": "Electronics",
+            "cell phone": "Mobile Device", "book": "Book / Document",
+            "teddy bear": "Toy / Indoor Object", "hair drier": "Personal Item",
+            "toothbrush": "Personal Item", "vase": "Indoor Decor", "tie": "Person / Portrait",
+        }
+
+        vehicles_found = 0
+        non_parking_hits = []
+        if self.coco_model is not None:
+            try:
+                coco_results = self.coco_model.predict(img, conf=0.25, verbose=False)
+                for cr in coco_results:
+                    for box in cr.boxes:
+                        cls_id = int(box.cls[0].item())
+                        cname = cr.names.get(cls_id, "")
+                        conf = float(box.conf[0].item())
+                        x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
+                        area_pct = ((x2 - x1) * (y2 - y1)) / max(1.0, float(W * H)) * 100.0
+                        if cname in vehicle_classes and ((conf >= 0.35 and area_pct >= 0.4) or (conf >= 0.25 and area_pct >= 1.5)):
+                            vehicles_found += 1
+                        elif cname in non_parking_coco_map and area_pct >= 2.5:
+                            non_parking_hits.append({
+                                "class": cname,
+                                "group": non_parking_coco_map[cname],
+                                "conf": conf,
+                                "area_pct": area_pct,
+                            })
+            except Exception as e:
+                print(f"[AI Validator] COCO detection notice: {e}")
+
+        if vehicles_found == 0 and (pct_pure_white > 0.52 or non_dark_top3_exact > 0.45):
+            return {
+                "is_parking_space": False,
+                "confidence": 94.0,
+                "detected_subject": "Document / Digital Screenshot",
+                "reason": "This looks like a document, blank canvas, or digital screenshot rather than a parking space or land plot. Please upload an actual site photograph.",
+                "vehicles_found": 0,
+                "non_parking_objects": [],
+            }
+
+        # Evaluate COCO non-parking foreground hits
+        non_person_hits = [h for h in non_parking_hits if h["class"] not in ("person", "tie")]
+        person_hits = [h for h in non_parking_hits if h["class"] in ("person", "tie")]
+
+        if vehicles_found == 0:
+            strong_non_person = [h for h in non_person_hits if h["conf"] >= 0.45 and h["area_pct"] >= 5.0]
+            cum_non_person_area = sum(h["area_pct"] for h in non_person_hits if h["conf"] >= 0.36 and h["area_pct"] >= 3.0)
+            distinct_non_person = [h for h in non_person_hits if h["conf"] >= 0.36 and h["area_pct"] >= 4.0]
+            if strong_non_person or cum_non_person_area >= 12.0 or (len(distinct_non_person) >= 2 and cum_non_person_area >= 10.0):
+                top_hit = max(strong_non_person or non_person_hits, key=lambda h: h["conf"] * h["area_pct"])
+                return {
+                    "is_parking_space": False,
+                    "confidence": round(min(99.0, top_hit["conf"] * 100.0 + 12.0), 1),
+                    "detected_subject": f"{top_hit['group']} ({top_hit['class']})",
+                    "reason": f"Not a valid parking space: detected {top_hit['group'].lower()} ('{top_hit['class']}') instead of a parking lot, garage, or plot.",
+                    "vehicles_found": 0,
+                    "non_parking_objects": [h["class"] for h in non_parking_hits[:5]],
+                }
+
+            strong_person = [h for h in person_hits if h["conf"] >= 0.50 and h["area_pct"] >= 12.0]
+            cum_person_area = sum(h["area_pct"] for h in person_hits if h["conf"] >= 0.45 and h["area_pct"] >= 4.0)
+            if strong_person or cum_person_area >= 16.0:
+                top_p = max(strong_person or person_hits, key=lambda h: h["area_pct"])
+                return {
+                    "is_parking_space": False,
+                    "confidence": round(min(98.0, top_p["conf"] * 100.0 + 8.0), 1),
+                    "detected_subject": "Person / Portrait",
+                    "reason": "Not a valid parking space: detected a human portrait or indoor scene with no parking area or vehicles.",
+                    "vehicles_found": 0,
+                    "non_parking_objects": [h["class"] for h in non_parking_hits[:5]],
+                }
+        else:
+            # Even with a background car, reject dominant close-up selfies or prominent indoor furniture/pets
+            dominant_selfie = [h for h in person_hits if h["conf"] >= 0.60 and h["area_pct"] >= 42.0]
+            dominant_indoor = [h for h in non_person_hits if h["conf"] >= 0.65 and h["area_pct"] >= 30.0]
+            if dominant_selfie:
+                return {
+                    "is_parking_space": False,
+                    "confidence": round(dominant_selfie[0]["conf"] * 100.0, 1),
+                    "detected_subject": "Close-up Portrait / Selfie",
+                    "reason": "Not a valid parking space: the photo is focused on a close-up person rather than showing a parking plot or bays.",
+                    "vehicles_found": vehicles_found,
+                    "non_parking_objects": [h["class"] for h in non_parking_hits[:5]],
+                }
+            if dominant_indoor:
+                top_d = dominant_indoor[0]
+                return {
+                    "is_parking_space": False,
+                    "confidence": round(top_d["conf"] * 100.0, 1),
+                    "detected_subject": f"{top_d['group']} ({top_d['class']})",
+                    "reason": f"Not a valid parking space: detected prominent {top_d['class']} rather than a parking lot or land parcel.",
+                    "vehicles_found": vehicles_found,
+                    "non_parking_objects": [h["class"] for h in non_parking_hits[:5]],
+                }
+
+        # Step 4: ImageNet semantic classifier fallback when no vehicles exist (screens, text docs, close-up flowers/food/pets)
+        if vehicles_found == 0 and self.imagenet_clf is not None and self.imagenet_categories:
+            try:
+                rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                x = cv2.resize(rgb, (224, 224)).astype(np.float32) / 255.0
+                mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
+                std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
+                t = torch.from_numpy((np.transpose(x, (2, 0, 1)) - mean) / std).unsqueeze(0).to(self.device)
+                with torch.no_grad():
+                    probs = torch.softmax(self.imagenet_clf(t), dim=1)[0]
+                vals, idxs = torch.topk(probs, 5)
+                top5 = [(self.imagenet_categories[int(i)], float(v)) for v, i in zip(vals, idxs)]
+
+                screen_doc_classes = {
+                    "web site", "menu", "crossword puzzle", "jigsaw puzzle", "book jacket",
+                    "comic book", "envelope", "binder", "scoreboard", "monitor", "screen",
+                    "television", "desktop computer", "laptop", "notebook"
+                }
+                doc_prob = sum(v for lbl, v in top5 if lbl in screen_doc_classes)
+                if doc_prob >= 0.075:
+                    top_lbl = next(lbl for lbl, _ in top5 if lbl in screen_doc_classes)
+                    return {
+                        "is_parking_space": False,
+                        "confidence": round(min(96.0, 75.0 + doc_prob * 100.0), 1),
+                        "detected_subject": f"Document / Screen ({top_lbl})",
+                        "reason": f"Not a valid parking space: image resembles a screen, webpage, or document ('{top_lbl}') instead of a parking site.",
+                        "vehicles_found": 0,
+                        "non_parking_objects": [lbl for lbl, _ in top5[:3]],
+                    }
+
+                non_parking_keywords = (
+                    "terrier", "retriever", "spaniel", "poodle", "hound", "beagle", "husky", "pug",
+                    "tabby", "persian cat", "siamese", "egyptian cat", "kitten", "puppy",
+                    "pizza", "cheeseburger", "hotdog", "ice cream", "espresso", "guacamole",
+                    "burrito", "plate", "strawberry", "banana", "orange", "lemon", "pineapple",
+                    "broccoli", "cauliflower", "mushroom", "chocolate sauce",
+                    "daisy", "rose", "sunflower", "vase", "studio couch", "four-poster",
+                    "wardrobe", "bookcase", "toilet seat", "bathtub", "washbasin",
+                    "jersey", "bikini", "sunglasses", "wig", "lipstick", "shoe", "sneaker",
+                    "acoustic guitar", "electric guitar", "grand piano", "violin"
+                )
+                closeup_hits = [(lbl, v) for lbl, v in top5 if any(kw in lbl.lower() for kw in non_parking_keywords)]
+                closeup_prob = sum(v for _, v in closeup_hits)
+                if closeup_prob >= 0.25 and closeup_hits:
+                    top_lbl = closeup_hits[0][0]
+                    return {
+                        "is_parking_space": False,
+                        "confidence": round(min(97.0, 60.0 + closeup_prob * 80.0), 1),
+                        "detected_subject": f"Non-Parking Object ({top_lbl})",
+                        "reason": f"Not a valid parking space: detected close-up subject ('{top_lbl}') instead of a parking lot, garage, or land plot.",
+                        "vehicles_found": 0,
+                        "non_parking_objects": [lbl for lbl, _ in closeup_hits],
+                    }
+            except Exception as e:
+                print(f"[AI Validator] ImageNet guard notice: {e}")
+
+        return {
+            "is_parking_space": True,
+            "confidence": 92.0 if vehicles_found > 0 else 82.0,
+            "detected_subject": "Parking Lot / Land Plot",
+            "reason": "",
+            "vehicles_found": vehicles_found,
+            "non_parking_objects": [],
+        }
 
     def evaluate_parking_image(self, img_input, capture_mode: str = "auto", site_attrs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
@@ -151,37 +428,8 @@ class ParkingSpaceEvaluator:
         - U-Net Segmentation (parking bay area, ground coverage %, markings clarity)
         - YOLO Vehicle & Slot Detection (empty slots, occupied slots, vehicle count, occupancy rate)
         """
-        # img_input can be numpy array, file path, HTTP/HTTPS URL, or base64 string
-        if isinstance(img_input, str):
-            img_input_clean = img_input.strip()
-            if img_input_clean.startswith("data:image"):
-                try:
-                    payload = img_input_clean.split(",", 1)[1] if "," in img_input_clean else img_input_clean
-                    img_data = base64.b64decode(payload)
-                    nparr = np.frombuffer(img_data, np.uint8)
-                    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                except Exception as e:
-                    print(f"[AI Evaluator] Base64 decode error: {e}")
-                    img = None
-            elif img_input_clean.startswith("http://") or img_input_clean.startswith("https://"):
-                try:
-                    import urllib.request
-                    req = urllib.request.Request(img_input_clean, headers={'User-Agent': 'Mozilla/5.0'})
-                    with urllib.request.urlopen(req, timeout=12) as response:
-                        img_bytes = response.read()
-                        nparr = np.frombuffer(img_bytes, np.uint8)
-                        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                except Exception as e:
-                    print(f"[AI Evaluator] URL fetch error ({img_input_clean}): {e}")
-                    img = None
-            elif os.path.exists(img_input_clean):
-                img = cv2.imread(img_input_clean)
-            else:
-                img = None
-        else:
-            img = img_input
-
-        if img is None:
+        img, decoded_ok = self._decode_image_input(img_input)
+        if not decoded_ok or img is None:
             print("[AI Evaluator] Warning: Could not decode image input, creating fallback image")
             img = np.full((640, 640, 3), 120, dtype=np.uint8)
 

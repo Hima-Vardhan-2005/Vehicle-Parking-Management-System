@@ -669,6 +669,22 @@ export async function completeBookingApi(bookingId) {
   }
 }
 
+export async function validateLandImageApi(imageData) {
+  const response = await fetch(`${API_BASE_URL}/parking/validate-land-image`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image_data: imageData }),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    const err = new Error(data.detail || 'Failed to validate uploaded image');
+    err.isApiError = true;
+    err.status = response.status;
+    throw err;
+  }
+  return data;
+}
+
 export async function trainLandImageModelApi(payload) {
   const response = await fetch(`${API_BASE_URL}/parking/train-land-image`, {
     method: 'POST',
@@ -677,7 +693,10 @@ export async function trainLandImageModelApi(payload) {
   });
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(data.detail || 'Failed to train model on uploaded image');
+    const err = new Error(data.detail || 'Failed to train model on uploaded image');
+    err.isApiError = true;
+    err.status = response.status;
+    throw err;
   }
   return data;
 }
@@ -691,10 +710,16 @@ export async function submitLandAssessmentApi(landData) {
     });
     const data = await response.json();
     if (!response.ok) {
-      throw new Error(data.detail || 'Failed to evaluate land');
+      const apiErr = new Error(data.detail || 'Failed to evaluate land');
+      apiErr.isApiError = true;
+      apiErr.status = response.status;
+      throw apiErr;
     }
     return data;
   } catch (err) {
+    if (err?.isApiError) {
+      throw err;
+    }
     console.warn('Backend offline, running local client assessment calculation:', err);
     // Offline simulation calculation
     const area = landData.approx_area_sqft || 1500;

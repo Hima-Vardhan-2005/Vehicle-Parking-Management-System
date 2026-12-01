@@ -48,6 +48,9 @@ class TrainLandImageRequest(BaseModel):
     security_fencing: Optional[str] = None
     water_drainage: Optional[str] = None
 
+class ValidateLandImageRequest(BaseModel):
+    image_data: str
+
 # Pre-seeded realistic parking locations across Aizawl, Mizoram
 AIZAWL_PARKING_DATA = [
     {
@@ -726,6 +729,19 @@ def complete_booking(booking_id: int, db: Session = Depends(get_db)):
 # LAND / PUBLIC PARKING EVALUATION & ASSESSMENT ENDPOINTS
 # -------------------------------------------------------------
 
+def _ensure_valid_parking_image(image_input: str) -> dict:
+    """Validates that the uploaded image is a parking space/land plot; raises HTTP 422 otherwise."""
+    from ml_pipeline.parking_evaluator import ParkingSpaceEvaluator
+    evaluator = ParkingSpaceEvaluator.get_instance()
+    validation = evaluator.validate_parking_space_image(image_input)
+    if not validation.get("is_parking_space", True):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=validation.get("reason") or "Uploaded image is not a valid parking space or land plot.",
+        )
+    return validation
+
+
 def evaluate_parking_feasibility(req: LandAssessmentRequest):
     """
     Evaluates uploaded land image automatically across sanitation, lighting,
@@ -753,6 +769,8 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
 
     calculated_dims = None
     if single_img:
+        _ensure_valid_parking_image(single_img)
+
         if req.train_on_upload:
             try:
                 from ml_pipeline.land_4section_model import Land4SectionEvaluator
@@ -1084,6 +1102,19 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         "model_training": training_report,
     }
 
+@router.post("/validate-land-image")
+def validate_land_image(req: ValidateLandImageRequest):
+    """Validates whether the uploaded image depicts a parking space, garage, or plot."""
+    try:
+        from ml_pipeline.parking_evaluator import ParkingSpaceEvaluator
+        evaluator = ParkingSpaceEvaluator.get_instance()
+        return evaluator.validate_parking_space_image(req.image_data)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Image validation error: {str(e)}"
+        )
+
 @router.post("/train-land-image")
 def train_model_on_uploaded_land_image(req: TrainLandImageRequest):
     """
@@ -1091,6 +1122,7 @@ def train_model_on_uploaded_land_image(req: TrainLandImageRequest):
     (Sanitation, Lighting, Security from Rain, Other) directly when a user uploads an image.
     """
     try:
+        _ensure_valid_parking_image(req.image_data)
         from ml_pipeline.land_4section_model import Land4SectionEvaluator
         evaluator = Land4SectionEvaluator.get_instance()
         site_attrs = {
@@ -1115,6 +1147,8 @@ def train_model_on_uploaded_land_image(req: TrainLandImageRequest):
             "training": train_res,
             "preview_four_sections": preview_sections,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1367,6 +1401,8 @@ def evaluate_parking_ai(req: ImageEvaluationRequest):
     and Lighting Analysis (illumination safety classifier).
     """
     try:
+        if req.image_data:
+            _ensure_valid_parking_image(req.image_data)
         from ml_pipeline.parking_evaluator import ParkingSpaceEvaluator
         evaluator = ParkingSpaceEvaluator.get_instance()
         input_data = req.image_data if req.image_data else "ml_pipeline/datasets/lot_day_1.jpg"
@@ -1377,6 +1413,8 @@ def evaluate_parking_ai(req: ImageEvaluationRequest):
             area_slots = max(1, int(req.approx_area_sqft / 240))
             result["yolo_evaluation"]["area_adjusted_capacity"] = area_slots
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
