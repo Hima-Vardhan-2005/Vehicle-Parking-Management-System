@@ -799,8 +799,14 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
             })
 
             score = int((score * 0.60) + (ai_eval["composite_evaluation"]["overall_score"] * 0.40))
+            vision_composite_score = int(round(ai_eval["composite_evaluation"]["overall_score"]))
         except Exception as e:
             print(f"[AI Vision Assessment] Fallback notice: {e}")
+            vision_composite_score = None
+    else:
+        vision_composite_score = None
+
+    after_vision_score = score
 
     try:
         if four_sections_data is None and single_img:
@@ -816,9 +822,12 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
 
     detected = (four_sections_data or {}).get("detected_attributes") or {}
 
+    score_adjustments = []
+
     # Factor 1: Road Access Width (Image-detected unless supplied)
     road = req.road_access_width or detected.get("road_access_width") or "Double Lane (> 16 ft)"
     if "Double Lane" in road:
+        score_adjustments.append({"label": "Road Access", "impact": 0, "detail": road})
         factors.append({
             "name": "Road Access & Entry Width",
             "score": 95,
@@ -828,6 +837,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         })
     elif "Single Lane" in road:
         score -= 15
+        score_adjustments.append({"label": "Road Access", "impact": -15, "detail": road})
         factors.append({
             "name": "Road Access & Entry Width",
             "score": 70,
@@ -838,6 +848,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         recommendations.append("Install an entrance convex mirror & digital Entry/Exit signal lamp.")
     else:
         score -= 30
+        score_adjustments.append({"label": "Road Access", "impact": -30, "detail": road})
         factors.append({
             "name": "Road Access & Entry Width",
             "score": 45,
@@ -850,6 +861,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
     # Factor 2: Slope & Terrain Gradient (User-provided inclination)
     slope = req.hill_slope_angle or detected.get("hill_slope_angle") or "Gentle (0-10 deg)"
     if "Gentle" in slope or "Flat" in slope:
+        score_adjustments.append({"label": "Inclination", "impact": 0, "detail": slope})
         factors.append({
             "name": "Slope & Terrain Incline",
             "score": 90,
@@ -859,6 +871,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         })
     elif "Moderate" in slope:
         score -= 12
+        score_adjustments.append({"label": "Inclination", "impact": -12, "detail": slope})
         factors.append({
             "name": "Slope & Terrain Incline",
             "score": 72,
@@ -869,6 +882,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         recommendations.append("Install heavy-duty rubberized or concrete wheel stoppers on all bays.")
     else:
         score -= 25
+        score_adjustments.append({"label": "Inclination", "impact": -25, "detail": slope})
         factors.append({
             "name": "Slope & Terrain Incline",
             "score": 50,
@@ -881,6 +895,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
     # Factor 3: Ground Surface Condition (Image-detected)
     surface = req.surface_condition or detected.get("surface_condition") or "Paved Concrete"
     if "Concrete" in surface:
+        score_adjustments.append({"label": "Surface", "impact": 0, "detail": surface})
         factors.append({
             "name": "Surface Pavement Durability",
             "score": 95,
@@ -889,6 +904,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
             "notes": "Detected concrete pavement handles heavy axle loads during heavy monsoons."
         })
     elif "Asphalt" in surface:
+        score_adjustments.append({"label": "Surface", "impact": 0, "detail": surface})
         factors.append({
             "name": "Surface Pavement Durability",
             "score": 85,
@@ -898,6 +914,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         })
     elif "Gravel" in surface:
         score -= 15
+        score_adjustments.append({"label": "Surface", "impact": -15, "detail": surface})
         factors.append({
             "name": "Surface Pavement Durability",
             "score": 60,
@@ -908,6 +925,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         recommendations.append("Apply compacted paver blocks or concrete topping to eliminate gravel slippage.")
     else:
         score -= 28
+        score_adjustments.append({"label": "Surface", "impact": -28, "detail": surface})
         factors.append({
             "name": "Surface Pavement Durability",
             "score": 40,
@@ -920,6 +938,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
     # Factor 4: Water Drainage & Rain Protection (Image-detected)
     drain = req.water_drainage or detected.get("water_drainage") or "Adequate Drainage"
     if "Adequate" in drain or "Covered" in drain:
+        score_adjustments.append({"label": "Drainage / Rain", "impact": 0, "detail": drain})
         factors.append({
             "name": "Drainage & Rain Protection",
             "score": 92 if "Covered" in drain else 88,
@@ -929,6 +948,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         })
     else:
         score -= 15
+        score_adjustments.append({"label": "Drainage / Rain", "impact": -15, "detail": drain})
         factors.append({
             "name": "Drainage & Rain Protection",
             "score": 55,
@@ -941,6 +961,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
     # Factor 5: Lighting & Night Security (Image-detected)
     light = req.lighting_night_safety or detected.get("lighting_night_safety") or "Moderate Streetlight"
     if "Bright" in light or "Floodlight" in light:
+        score_adjustments.append({"label": "Lighting", "impact": 0, "detail": light})
         factors.append({
             "name": "Night Illumination & CCTV",
             "score": 92,
@@ -950,6 +971,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         })
     elif "Moderate" in light:
         score -= 8
+        score_adjustments.append({"label": "Lighting", "impact": -8, "detail": light})
         factors.append({
             "name": "Night Illumination & CCTV",
             "score": 68,
@@ -960,6 +982,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         recommendations.append("Mount 2x 50W Solar LED motion-sensor floodlights and night-vision IP CCTV.")
     else:
         score -= 18
+        score_adjustments.append({"label": "Lighting", "impact": -18, "detail": light})
         factors.append({
             "name": "Night Illumination & CCTV",
             "score": 45,
@@ -968,6 +991,8 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
             "notes": "Low illumination detected in image; high-lumen lighting upgrades are required before operation."
         })
         recommendations.append("Install bright overhead LED floodlights covering all bays and entry paths.")
+
+    site_factor_score = score
 
     fencing = req.security_fencing or detected.get("security_fencing") or "Partial Fencing"
 
@@ -997,15 +1022,33 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
 
     monthly_rev = int((car_capacity * 25 * 8 * 26) + (bike_capacity * 10 * 8 * 26))
 
+    sec_avg = None
+    four_sec_scores = None
     if four_sections_data:
-        sec_avg = sum(
-            four_sections_data[k]["score"]
+        four_sec_scores = {
+            k: four_sections_data[k]["score"]
             for k in ("sanitation", "lighting", "security_from_rain", "other")
-        ) / 4.0
+        }
+        sec_avg = round(sum(four_sec_scores.values()) / 4.0, 1)
         score = int(round((score * 0.55) + (sec_avg * 0.45)))
 
     # Overall Verdict
     final_score = max(35, min(98, score))
+
+    score_breakdown = {
+        "base_score": 100,
+        "vision_composite": vision_composite_score,
+        "after_vision_score": after_vision_score,
+        "adjustments": score_adjustments,
+        "site_factor_score": site_factor_score,
+        "four_section_scores": four_sec_scores,
+        "four_section_avg": sec_avg,
+        "site_weight_pct": 55 if sec_avg is not None else 100,
+        "section_weight_pct": 45 if sec_avg is not None else 0,
+        "raw_blended_score": score,
+        "final_score": final_score,
+        "admin_threshold": 70,
+    }
     if final_score >= 85:
         verdict = "Highly Recommended"
     elif final_score >= 70:
@@ -1037,6 +1080,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         "ai_vision_models": ai_vision_data,
         "four_sections": four_sections_data,
         "detected_attributes": detected_summary,
+        "score_breakdown": score_breakdown,
         "model_training": training_report,
     }
 
@@ -1113,6 +1157,7 @@ def evaluate_land_for_parking(req: LandAssessmentRequest, db: Session = Depends(
     assessment_dict = assessment.to_dict()
     assessment_dict["four_sections"] = analysis.get("four_sections")
     assessment_dict["detected_attributes"] = detected
+    assessment_dict["score_breakdown"] = analysis.get("score_breakdown")
     assessment_dict["ai_vision_models"] = analysis.get("ai_vision_models")
     assessment_dict["model_training"] = analysis.get("model_training")
     assessment_dict["computed_area_sqft"] = analysis.get("computed_area_sqft")
@@ -1173,10 +1218,10 @@ def submit_land_for_admin_verification(
     if not assessment:
         raise HTTPException(status_code=404, detail="Land assessment record not found")
 
-    if (assessment.overall_score or 0) <= 80:
+    if (assessment.overall_score or 0) < 70:
         raise HTTPException(
             status_code=400,
-            detail=f"Overall score must be above 80 to send to Admin for verification (current score: {assessment.overall_score}).",
+            detail=f"Overall score must be 70 or above to send to Admin for verification (current score: {assessment.overall_score}).",
         )
 
     title = req.land_title.strip()

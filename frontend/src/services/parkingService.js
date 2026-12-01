@@ -732,7 +732,30 @@ export async function submitLandAssessmentApi(landData) {
         approx_area_sqft: area,
         image_url: landData.image_url,
         overall_score: score,
-        viability_verdict: score >= 75 ? 'Feasible & Commercial Ready' : 'Feasible with Improvements',
+        viability_verdict: score >= 70 ? 'Feasible & Commercial Ready' : 'Feasible with Improvements',
+        score_breakdown: {
+          base_score: 100,
+          vision_composite: null,
+          after_vision_score: 100,
+          adjustments: [
+            { label: 'Road Access', impact: roadWidth.includes('Single') ? -15 : 0, detail: roadWidth },
+            { label: 'Inclination', impact: slope.includes('Moderate') ? -12 : slope.includes('Steep') ? -22 : 0, detail: slope },
+            { label: 'Surface', impact: surface.includes('Gravel') ? -15 : 0, detail: surface }
+          ],
+          site_factor_score: score,
+          four_section_scores: {
+            sanitation: sanitationScore,
+            lighting: lightingScore,
+            security_from_rain: rainScore,
+            other: otherScore
+          },
+          four_section_avg: Number(((sanitationScore + lightingScore + rainScore + otherScore) / 4).toFixed(1)),
+          site_weight_pct: 55,
+          section_weight_pct: 45,
+          raw_blended_score: score,
+          final_score: score,
+          admin_threshold: 70
+        },
         estimated_capacity_cars: cars,
         estimated_capacity_bikes: bikes,
         estimated_monthly_revenue: monthlyRev,

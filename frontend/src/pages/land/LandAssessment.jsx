@@ -13,6 +13,7 @@ import {
   Navigation,
   LogIn,
   UserPlus,
+  Info,
   Car,
   Bike,
   DollarSign,
@@ -83,6 +84,18 @@ export default function LandAssessmentPage({
   });
   const [submittingVerify, setSubmittingVerify] = useState(false);
   const [verifyFeedback, setVerifyFeedback] = useState({ type: '', message: '' });
+  const [showScoreBreakdown, setShowScoreBreakdown] = useState(false);
+
+  useEffect(() => {
+    if (!showScoreBreakdown) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setShowScoreBreakdown(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showScoreBreakdown]);
 
   useEffect(() => {
     if (currentUser) {
@@ -202,7 +215,7 @@ export default function LandAssessmentPage({
 
   const handleSubmitToAdmin = async (e) => {
     e.preventDefault();
-    if (!assessmentResult || (assessmentResult.overall_score || 0) <= 80) return;
+    if (!assessmentResult || (assessmentResult.overall_score || 0) < 70) return;
 
     if (!verifyLocation.land_title.trim() || !verifyLocation.address.trim()) {
       setVerifyFeedback({ type: 'error', message: 'Please enter a site name and full address before sending to Admin.' });
@@ -375,7 +388,7 @@ export default function LandAssessmentPage({
               </p>
 
               <div className="verdict-chip-row">
-                <span className={`verdict-pill ${assessmentResult.overall_score >= 75 ? 'high' : 'medium'}`}>
+                <span className={`verdict-pill ${assessmentResult.overall_score >= 70 ? 'high' : 'medium'}`}>
                   <CheckCircle2 size={16} />
                   <span>{assessmentResult.viability_verdict}</span>
                 </span>
@@ -385,12 +398,114 @@ export default function LandAssessmentPage({
               </div>
             </div>
 
-            <div className="hero-score-dial">
-              <div className="score-circle">
-                <span className="score-num">{assessmentResult.overall_score}</span>
-                <span className="score-scale">/100</span>
-              </div>
-              <span className="score-label">Public Parking Viability Score</span>
+            <div
+              className={`score-dial-anchor ${showScoreBreakdown ? 'is-open' : ''}`}
+              onMouseEnter={() => setShowScoreBreakdown(true)}
+              onMouseLeave={() => setShowScoreBreakdown(false)}
+              onFocus={() => setShowScoreBreakdown(true)}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget)) {
+                  setShowScoreBreakdown(false);
+                }
+              }}
+            >
+              <button
+                type="button"
+                className="hero-score-dial"
+                aria-expanded={showScoreBreakdown}
+                aria-describedby="scoreBreakdownTooltip"
+                onClick={() => setShowScoreBreakdown((prev) => !prev)}
+              >
+                <div className="score-circle">
+                  <span className="score-num">{assessmentResult.overall_score}</span>
+                  <span className="score-scale">/100</span>
+                </div>
+                <span className="score-label">Public Parking Viability Score</span>
+                <span className="score-hover-hint">
+                  <Info size={12} />
+                  <span>Hover for calculation</span>
+                </span>
+              </button>
+
+              {(() => {
+                const bd = assessmentResult.score_breakdown;
+                const fs = assessmentResult.four_sections;
+                const fourAvg =
+                  bd?.four_section_avg ??
+                  (fs
+                    ? Number(
+                        (
+                          ((fs.sanitation?.score || 0) +
+                            (fs.lighting?.score || 0) +
+                            (fs.security_from_rain?.score || 0) +
+                            (fs.other?.score || 0)) /
+                          4
+                        ).toFixed(1)
+                      )
+                    : null);
+                const siteScore = bd?.site_factor_score ?? assessmentResult.overall_score;
+                const siteWt = bd?.site_weight_pct ?? (fourAvg !== null ? 55 : 100);
+                const secWt = bd?.section_weight_pct ?? (fourAvg !== null ? 45 : 0);
+
+                return (
+                  <div
+                    id="scoreBreakdownTooltip"
+                    role="tooltip"
+                    className={`score-breakdown-popover ${showScoreBreakdown ? 'visible' : ''}`}
+                  >
+                    <div className="breakdown-head">
+                      <strong>Overall Score Calculation</strong>
+                      <span>Threshold: 70+</span>
+                    </div>
+
+                    <div className="breakdown-group">
+                      <div className="breakdown-row">
+                        <span>Base Land Score</span>
+                        <strong>{bd?.base_score ?? 100}</strong>
+                      </div>
+                      {bd?.vision_composite != null && (
+                        <div className="breakdown-row">
+                          <span>After AI Vision Blend (60/40)</span>
+                          <strong>{bd.after_vision_score} (CV: {bd.vision_composite})</strong>
+                        </div>
+                      )}
+                      {bd?.adjustments?.map((adj, idx) => (
+                        <div key={idx} className="breakdown-row sub">
+                          <span>{adj.label} ({adj.detail.split('(')[0].trim()})</span>
+                          <strong className={adj.impact < 0 ? 'neg' : 'ok'}>
+                            {adj.impact === 0 ? '0' : adj.impact}
+                          </strong>
+                        </div>
+                      ))}
+                      <div className="breakdown-row total">
+                        <span>Site &amp; Vision Subtotal ({siteWt}%)</span>
+                        <strong>{siteScore}</strong>
+                      </div>
+                    </div>
+
+                    {fourAvg !== null && (
+                      <div className="breakdown-group">
+                        <div className="breakdown-mini-grid">
+                          <span>Sanitation: <strong>{fs?.sanitation?.score ?? bd?.four_section_scores?.sanitation}</strong></span>
+                          <span>Lighting: <strong>{fs?.lighting?.score ?? bd?.four_section_scores?.lighting}</strong></span>
+                          <span>Rain Sec.: <strong>{fs?.security_from_rain?.score ?? bd?.four_section_scores?.security_from_rain}</strong></span>
+                          <span>Other: <strong>{fs?.other?.score ?? bd?.four_section_scores?.other}</strong></span>
+                        </div>
+                        <div className="breakdown-row total">
+                          <span>4-Section Avg ({secWt}%)</span>
+                          <strong>{fourAvg}</strong>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="breakdown-formula">
+                      {fourAvg !== null
+                        ? `(${siteScore} × 0.55) + (${fourAvg} × 0.45) = ${assessmentResult.overall_score}/100`
+                        : `Final Score = ${assessmentResult.overall_score}/100`}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
@@ -564,7 +679,7 @@ export default function LandAssessmentPage({
 
             <div className="recommendations-card" style={{ gridColumn: assessmentResult.image_url ? 'auto' : '1 / -1' }}>
               <div className="onboarding-action-box" style={{ marginTop: 0 }}>
-                {assessmentResult.overall_score > 80 ? (
+                {assessmentResult.overall_score >= 70 ? (
                   assessmentResult.submitted_for_verification ? (
                     <div className="verification-submitted-box">
                       <div className="verification-status-pill">
@@ -618,7 +733,7 @@ export default function LandAssessmentPage({
                     </div>
                   ) : (
                     <form onSubmit={handleSubmitToAdmin} className="admin-verify-form">
-                      <h4>Eligible for Admin Verification (Score {assessmentResult.overall_score} &gt; 80)</h4>
+                      <h4>Eligible for Admin Verification (Score {assessmentResult.overall_score} ≥ 70)</h4>
                       <p>
                         Signed in as <strong>{currentUser.full_name}</strong>. Add your parking location details to send this image and location to Admin.
                       </p>
@@ -717,7 +832,7 @@ export default function LandAssessmentPage({
                   <>
                     <h4>Not Eligible for Admin Verification Yet</h4>
                     <p>
-                      Overall score is <strong>{assessmentResult.overall_score}/100</strong>. A score above <strong>80</strong> is required before sending the plot image and location to Admin for verification.
+                      Overall score is <strong>{assessmentResult.overall_score}/100</strong>. A score of at least <strong>70</strong> is required before sending the plot image and location to Admin for verification.
                     </p>
                     <div className="cta-actions-row">
                       <button type="button" className="btn-test-another" onClick={resetForm}>

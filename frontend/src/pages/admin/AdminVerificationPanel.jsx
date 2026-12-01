@@ -164,7 +164,7 @@ export default function AdminVerificationPanel({
           </div>
           <h1>Parking Space Verification Queue</h1>
           <p className="admin-subtitle">
-            Inspect submitted plot images (AI score &gt; 80) and verify their real-world location before publishing.
+            Inspect submitted plot images (AI score 70+) and verify their real-world location before publishing.
           </p>
         </div>
 
