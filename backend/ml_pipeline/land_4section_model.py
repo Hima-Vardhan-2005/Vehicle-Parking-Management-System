@@ -5,6 +5,7 @@ import glob
 import base64
 import random
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional, List, Tuple
 
 import cv2
@@ -291,28 +292,34 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
 
     # Covered garage / shed indicator: ceiling lights in neutral shaded ceiling OR roof overhang blocking sky
     # (Excludes elevated outdoor cameras bordered by green/autumn trees or grass in upper region)
-    is_indoor_covered = top_foliage_ratio < 0.14 and (
-        (
-            0.003 <= upper_bright_fixtures <= 0.22
-            and upper_dark_ceiling > 0.30
-            and sky_exposure_ratio < 0.22
+    cat_hint = str(site_attrs.get("category", ""))
+    if cat_hint.startswith("open_") or cat_hint.startswith("rainy_"):
+        is_indoor_covered = False
+    elif cat_hint.startswith("covered_"):
+        is_indoor_covered = True
+    else:
+        is_indoor_covered = top_foliage_ratio < 0.14 and (
+            (
+                0.003 <= upper_bright_fixtures <= 0.22
+                and upper_dark_ceiling > 0.30
+                and sky_exposure_ratio < 0.22
+            )
+            or (
+                has_roof_overhang
+                and ceiling_darker_than_floor
+                and sky_exposure_ratio < 0.16
+                and avg_luma > 34.0
+                and effective_mud_ratio < 0.12
+                and top_foliage_ratio < 0.09
+            )
+            or (
+                upper_shaded_ceiling > 0.65
+                and sky_exposure_ratio < 0.08
+                and avg_luma > 38.0
+                and effective_mud_ratio < 0.10
+                and top_foliage_ratio < 0.08
+            )
         )
-        or (
-            has_roof_overhang
-            and ceiling_darker_than_floor
-            and sky_exposure_ratio < 0.16
-            and avg_luma > 34.0
-            and effective_mud_ratio < 0.12
-            and top_foliage_ratio < 0.09
-        )
-        or (
-            upper_shaded_ceiling > 0.65
-            and sky_exposure_ratio < 0.08
-            and avg_luma > 38.0
-            and effective_mud_ratio < 0.10
-            and top_foliage_ratio < 0.08
-        )
-    )
     canopy_cover_pct = 85.0 if is_indoor_covered else max(0.0, min(40.0, (1.0 - sky_exposure_ratio) * 28.0 - 8.0))
 
     # Puddle glint ONLY on smooth flat un-bounded horizontal sheets (excludes white cars, bay lines, highlights)
@@ -632,12 +639,13 @@ def _augment_image_batch(img_bgr: np.ndarray) -> List[np.ndarray]:
 
 
 class LandManifestDataset(Dataset):
-    """Streaming PyTorch Dataset loading persisted 10,000-image train / 400-image test splits."""
+    """Streaming PyTorch Dataset loading persisted train / test splits from manifest records."""
 
-    def __init__(self, root_dir: str, records: List[Dict[str, Any]], img_size: int = 128):
+    def __init__(self, root_dir: str, records: List[Dict[str, Any]], img_size: int = 128, sample_weights: Optional[List[float]] = None):
         self.root_dir = root_dir
         self.records = records
         self.img_size = img_size
+        self.sample_weights = sample_weights
 
     def __len__(self) -> int:
         return len(self.records)
@@ -651,6 +659,9 @@ class LandManifestDataset(Dataset):
         tensor = preprocess_for_net(img, size=self.img_size).squeeze(0)
         scores = torch.tensor([rec["scores"][s] / 100.0 for s in SECTIONS], dtype=torch.float32)
         classes = torch.tensor([rec["classes"][s] for s in SECTIONS], dtype=torch.long)
+        if self.sample_weights is not None:
+            w = torch.tensor(float(self.sample_weights[idx]), dtype=torch.float32)
+            return tensor, scores, classes, w
         return tensor, scores, classes
 
 
@@ -719,167 +730,222 @@ class Land4SectionEvaluator:
         with open(MODEL_META_PATH, "w", encoding="utf-8") as f:
             json.dump(self.meta, f, indent=2)
 
-    def _collect_real_dataset(self) -> Tuple[List[Tuple[np.ndarray, Dict[str, Any]]], List[Tuple[np.ndarray, Dict[str, Any]]]]:
+    def _stream_all_datasets(
+        self,
+        train_dir: str,
+        test_dir: str,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
-        Collects 650 real parking frames split cleanly into 600 train + 50 test:
-          - Augmented variations of lot_day_1, lot_day_2, lot_empty_1 (111 train + 9 test)
-          - All 290 lighting_analysis frames (265 train + 25 test)
-          - Diverse frames extracted from carPark.mp4 surveillance video (224 train + 16 test)
+        Streams 100% of ALL valid dataset samples (local lots, lighting_analysis, all carPark.mp4 frames,
+        all ~161,800+ CNRPark+EXT full scenes & bay patches in archive.zip, plus diverse minority scenes
+        for covered garages, mud/unpaved ground, and night lighting) straight to disk JPGs + manifest records
+        using bounded-RAM chunks + multi-threaded OpenCV encoding/target extraction.
         """
         rng = np.random.default_rng(101)
-        train_items: List[Tuple[np.ndarray, Dict[str, Any]]] = []
-        test_items: List[Tuple[np.ndarray, Dict[str, Any]]] = []
+        train_records: List[Dict[str, Any]] = []
+        test_records: List[Dict[str, Any]] = []
+        counters = {"train": 0, "test": 0}
+        cat_counts: Dict[str, int] = {}
 
-        real_labeled = [
-            ("lot_day_1.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
-            ("lot_day_2.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
-            ("lot_bright_sun.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
-            ("lot_night_1.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
-            ("lot_empty_1.jpg", {"category": "open_muddy_unpaved", "surface_condition": "Unpaved / Mud Ground", "lighting_night_safety": "Dark / No Lighting", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}),
-            ("lot_night_2.jpg", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
-        ]
-        for fname, attrs in real_labeled:
-            p = os.path.join(DATASETS_DIR, fname)
-            if os.path.exists(p):
-                im = cv2.imread(p)
-                if im is not None:
-                    variants = _random_aug_variants(im, 45, rng)
-                    # Add covered-garage views with extra parked vehicles so CNN learns cars do not lower rain security
-                    if attrs.get("category") == "covered_clean_garage":
-                        for idx_v in range(len(variants)):
-                            if idx_v % 2 == 1:
-                                _add_scene_cars(variants[idx_v], 88, rng, count_range=(1, 2))
-                    for v in variants[:40]:
-                        train_items.append((v, attrs))
-                    for v in variants[40:]:
-                        test_items.append((v, attrs))
+        def _worker_save_and_label(task):
+            mode, payload, fpath, rel_path, base_attrs, check_dark, is_test = task
+            if mode == "bytes":
+                arr = np.frombuffer(payload, np.uint8)
+                im = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if im is None:
+                    return None
+                if float(np.mean(im)) < 14.0:
+                    return None
+                im = cv2.resize(im, (192, 192))
+            else:
+                im = payload
+                if im is None:
+                    return None
+                if im.shape[0] != 192 or im.shape[1] != 192:
+                    im = cv2.resize(im, (192, 192))
 
-        # 290 frames from lighting_analysis -> 265 train + 25 test
-        la_pool = []
-        for folder, l_attr, cat in (
-            ("low_light", "Dark / No Lighting", "open_dark_night"),
-            ("normal_light", "Bright Floodlights & CCTV", "open_paved_daylight"),
-            ("overexposed", "Moderate Streetlight", "open_paved_daylight"),
-        ):
-            files = sorted(glob.glob(os.path.join(DATASETS_DIR, "lighting_analysis", folder, "*.jpg")))
-            for fp in files:
-                im = cv2.imread(fp)
-                if im is not None:
-                    la_pool.append((cv2.resize(im, (192, 192)), {"category": cat, "surface_condition": "Asphalt", "lighting_night_safety": l_attr, "water_drainage": "Adequate Drainage"}))
-        rng.shuffle(la_pool)
-        for im, attrs in la_pool[:265]:
-            train_items.append((im, attrs))
-        for im, attrs in la_pool[265:290]:
-            test_items.append((im, attrs))
+            attrs = dict(base_attrs)
+            if check_dark:
+                med_luma = float(np.median(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)))
+                if med_luma < 45.0:
+                    attrs["category"] = "open_dark_night"
+                    attrs["lighting_night_safety"] = "Dark / No Lighting"
 
-        # 240 frames from carPark.mp4 -> 224 train + 16 test
-        video_path = os.path.join(DATASETS_DIR, "carPark.mp4")
-        if os.path.exists(video_path):
-            cap = cv2.VideoCapture(video_path)
-            total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            if total_f > 10:
-                indices = np.linspace(0, total_f - 2, 240, dtype=int)
-                vid_items = []
-                for idx_v, fno in enumerate(indices):
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(fno))
+            cv2.imwrite(fpath, im, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            targets = extract_visual_targets(im, site_attrs=attrs)
+            rec = {
+                "file": rel_path,
+                "attrs": attrs,
+                "scores": targets["scores"],
+                "classes": targets["classes"],
+            }
+            return (is_test, rec)
+
+        def _submit_chunk(pool: ThreadPoolExecutor, tasks: List[Any]):
+            if not tasks:
+                return
+            for out in pool.map(_worker_save_and_label, tasks):
+                if out is None:
+                    continue
+                is_test, rec = out
+                cat = rec["attrs"].get("category", "other")
+                cat_counts[cat] = cat_counts.get(cat, 0) + 1
+                if is_test:
+                    test_records.append(rec)
+                else:
+                    train_records.append(rec)
+            total_saved = len(train_records) + len(test_records)
+            if total_saved > 0 and total_saved % 15000 < len(tasks):
+                print(
+                    f"[Land4Section] Streamed {len(train_records)} train + {len(test_records)} test samples..."
+                )
+
+        def _next_paths(is_test: bool, tag: str) -> Tuple[str, str]:
+            split_name = "test" if is_test else "train"
+            idx = counters[split_name]
+            counters[split_name] += 1
+            fname = f"{split_name}_{idx:06d}_{tag}.jpg"
+            out_dir = test_dir if is_test else train_dir
+            return os.path.join(out_dir, fname), os.path.join(split_name, fname)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            pending_tasks: List[Any] = []
+
+            def _enqueue(task):
+                pending_tasks.append(task)
+                if len(pending_tasks) >= 512:
+                    _submit_chunk(pool, pending_tasks)
+                    pending_tasks.clear()
+
+            # 1. Local high-res reference lots (covered, mud, bright daylight) -> 360 train + 24 test each
+            real_labeled = [
+                ("lot_day_1.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
+                ("lot_day_2.jpg", {"category": "covered_clean_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
+                ("lot_bright_sun.jpg", {"category": "covered_dim_garage", "surface_condition": "Paved Concrete", "lighting_night_safety": "Dark / No Lighting", "water_drainage": "Adequate Drainage", "security_fencing": "Gated & Full Wall Fencing"}),
+                ("lot_night_1.jpg", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
+                ("lot_empty_1.jpg", {"category": "open_muddy_unpaved", "surface_condition": "Unpaved / Mud Ground", "lighting_night_safety": "Dark / No Lighting", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}),
+                ("lot_night_2.jpg", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
+            ]
+            for fname, attrs in real_labeled:
+                p = os.path.join(DATASETS_DIR, fname)
+                if os.path.exists(p):
+                    im = cv2.imread(p)
+                    if im is not None:
+                        variants = _random_aug_variants(im, 384, rng)
+                        if str(attrs.get("category", "")).startswith("covered_"):
+                            for idx_v in range(len(variants)):
+                                if idx_v % 2 == 1:
+                                    _add_scene_cars(variants[idx_v], 88, rng, count_range=(1, 2))
+                        for idx_v, v in enumerate(variants):
+                            is_test = idx_v >= 360
+                            fp, rp = _next_paths(is_test, attrs["category"])
+                            _enqueue(("img", v, fp, rp, attrs, False, is_test))
+
+            # 2. All 290 lighting_analysis frames (95% train / 5% test)
+            for folder, l_attr, cat in (
+                ("low_light", "Dark / No Lighting", "open_dark_night"),
+                ("normal_light", "Bright Floodlights & CCTV", "open_paved_daylight"),
+                ("overexposed", "Moderate Streetlight", "open_paved_daylight"),
+            ):
+                files = sorted(glob.glob(os.path.join(DATASETS_DIR, "lighting_analysis", folder, "*.jpg")))
+                attrs = {"category": cat, "surface_condition": "Asphalt", "lighting_night_safety": l_attr, "water_drainage": "Adequate Drainage"}
+                for idx_f, fp_src in enumerate(files):
+                    im = cv2.imread(fp_src)
+                    if im is not None:
+                        is_test = (idx_f % 20 == 0)
+                        fp, rp = _next_paths(is_test, f"la_{cat}")
+                        _enqueue(("img", im, fp, rp, attrs, False, is_test))
+
+            # 3. ALL frames in carPark.mp4 (95% train / 5% test)
+            video_path = os.path.join(DATASETS_DIR, "carPark.mp4")
+            if os.path.exists(video_path):
+                cap = cv2.VideoCapture(video_path)
+                fno = 0
+                while True:
                     ret, frame = cap.read()
                     if not ret:
-                        continue
+                        break
                     frame_r = cv2.resize(frame, (192, 192))
-                    if idx_v % 3 == 0:
+                    if fno % 3 == 0:
                         frame_r = cv2.convertScaleAbs(frame_r, alpha=0.45, beta=-10)
                         attrs = {"category": "open_dark_night", "surface_condition": "Asphalt", "lighting_night_safety": "Dark / No Lighting", "water_drainage": "Adequate Drainage"}
                     else:
                         attrs = {"category": "open_paved_daylight", "surface_condition": "Paved Concrete", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage"}
-                    vid_items.append((frame_r, attrs))
-                for item in vid_items[:224]:
-                    train_items.append(item)
-                for item in vid_items[224:240]:
-                    test_items.append(item)
-            cap.release()
+                    is_test = (fno % 20 == 0)
+                    fp, rp = _next_paths(is_test, f"vid_{attrs['category']}")
+                    _enqueue(("img", frame_r, fp, rp, attrs, False, is_test))
+                    fno += 1
+                cap.release()
+                print(f"[Land4Section] Queued all {fno} carPark.mp4 surveillance frames.")
 
-        # Real CNRPark+EXT dataset from user-provided archive.zip (~4,100+ real photos & bay patches)
-        if os.path.exists(ARCHIVE_ZIP_PATH):
-            print(f"[Land4Section] Sampling real diverse multi-camera parking scenes from {os.path.basename(ARCHIVE_ZIP_PATH)}...")
-            with zipfile.ZipFile(ARCHIVE_ZIP_PATH, "r") as zf:
-                names = zf.namelist()
-                full_imgs = [
-                    n for n in names
-                    if n.startswith("CNR-EXT_FULL_IMAGE_1000x750/FULL_IMAGE_1000x750/") and n.lower().endswith(".jpg")
-                ]
-                ext_patches = [
-                    n for n in names
-                    if n.startswith("CNR-EXT-Patches-150x150/PATCHES/") and n.lower().endswith(".jpg")
-                ]
-                cnr_patches = [
-                    n for n in names
-                    if n.startswith("CNRPark-Patches-150x150/") and n.lower().endswith(".jpg")
-                ]
+            # 4. ALL images inside archive.zip (CNR-EXT full 1000x750 + CNR-EXT patches + CNRPark patches)
+            if os.path.exists(ARCHIVE_ZIP_PATH):
+                print(f"[Land4Section] Streaming ALL datasets inside {os.path.basename(ARCHIVE_ZIP_PATH)}...")
+                with zipfile.ZipFile(ARCHIVE_ZIP_PATH, "r") as zf:
+                    names = zf.namelist()
+                    full_imgs = [n for n in names if n.startswith("CNR-EXT_FULL_IMAGE_1000x750/FULL_IMAGE_1000x750/") and n.lower().endswith(".jpg")]
+                    ext_patches = [n for n in names if n.startswith("CNR-EXT-Patches-150x150/PATCHES/") and n.lower().endswith(".jpg")]
+                    cnr_patches = [n for n in names if n.startswith("CNRPark-Patches-150x150/") and n.lower().endswith(".jpg")]
 
-                def _read_zip_img(entry_name: str) -> Optional[np.ndarray]:
-                    arr = np.frombuffer(zf.read(entry_name), np.uint8)
-                    im = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                    if im is None:
-                        return None
-                    # Skip corrupted/blank sensor night blackouts
-                    if float(np.mean(im)) < 14.0:
-                        return None
-                    return cv2.resize(im, (192, 192))
+                    cnr_sources = [
+                        (sorted([n for n in full_imgs if "/SUNNY/" in n]), "cnr_sunny_full", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
+                        (sorted([n for n in full_imgs if "/OVERCAST/" in n]), "cnr_overcast_full", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
+                        (sorted([n for n in full_imgs if "/RAINY/" in n]), "cnr_rainy_full", {"category": "rainy_flooded_open", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}),
+                        (sorted([n for n in ext_patches if "/SUNNY/" in n]), "cnr_sunny_patch", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
+                        (sorted([n for n in ext_patches if "/OVERCAST/" in n]), "cnr_overcast_patch", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
+                        (sorted([n for n in ext_patches if "/RAINY/" in n]), "cnr_rainy_patch", {"category": "rainy_flooded_open", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}),
+                        (sorted(cnr_patches), "cnr_legacy_patch", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}),
+                    ]
+                    for entry_list, tag, base_attrs in cnr_sources:
+                        print(f"[Land4Section] Processing {tag}: {len(entry_list)} images...")
+                        for idx_e, entry in enumerate(entry_list):
+                            raw_bytes = zf.read(entry)
+                            is_test = (idx_e % 20 == 0)
+                            fp, rp = _next_paths(is_test, tag)
+                            _enqueue(("bytes", raw_bytes, fp, rp, base_attrs, True, is_test))
 
-                sunny_full = sorted([n for n in full_imgs if "/SUNNY/" in n])
-                overcast_full = sorted([n for n in full_imgs if "/OVERCAST/" in n])
-                rainy_full = sorted([n for n in full_imgs if "/RAINY/" in n])
+            # 5. Stream diverse covered garage, muddy unpaved, and night lots so minority classes remain crisp
+            minority_plan_train = {
+                "covered_clean_garage": 4000,
+                "covered_dim_garage": 4000,
+                "open_muddy_unpaved": 4000,
+                "open_dark_night": 2500,
+                "open_paved_daylight": 0,
+                "rainy_flooded_open": 0,
+            }
+            minority_plan_test = {
+                "covered_clean_garage": 250,
+                "covered_dim_garage": 250,
+                "open_muddy_unpaved": 250,
+                "open_dark_night": 150,
+                "open_paved_daylight": 0,
+                "rainy_flooded_open": 0,
+            }
+            for is_test, plan, seed in ((False, minority_plan_train, 42), (True, minority_plan_test, 2026)):
+                rng_syn = np.random.default_rng(seed)
+                remaining = dict(plan)
+                while sum(remaining.values()) > 0:
+                    batch_map = {k: min(250, v) for k, v in remaining.items()}
+                    for k in remaining:
+                        remaining[k] -= batch_map[k]
+                    syn_chunk = _generate_balanced_synthetic_lots(rng_syn, per_cat_counts=batch_map)
+                    for im, attrs in syn_chunk:
+                        fp, rp = _next_paths(is_test, f"syn_{attrs['category']}")
+                        _enqueue(("img", im, fp, rp, attrs, False, is_test))
 
-                sunny_patches = [n for n in ext_patches if "/SUNNY/" in n]
-                overcast_patches = [n for n in ext_patches if "/OVERCAST/" in n]
-                rainy_patches = [n for n in ext_patches if "/RAINY/" in n]
+            _submit_chunk(pool, pending_tasks)
+            pending_tasks.clear()
 
-                rng.shuffle(sunny_full)
-                rng.shuffle(overcast_full)
-                rng.shuffle(rainy_full)
-                rng.shuffle(sunny_patches)
-                rng.shuffle(overcast_patches)
-                rng.shuffle(rainy_patches)
-                rng.shuffle(cnr_patches)
-
-                cnr_sources = [
-                    # Full multi-camera 1000x750 views (~2,600 train + 115 test)
-                    (sunny_full[:880], "sunny_full", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}, 840),
-                    (overcast_full[:720], "overcast_full", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}, 685),
-                    (rainy_full[:1040], "rainy_full", {"category": "rainy_flooded_open", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}, 995),
-                    # Single-bay 150x150 patches with & without cars (~1,400 train + 65 test)
-                    (sunny_patches[:380] + cnr_patches[:180], "sunny_patch", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}, 535),
-                    (overcast_patches[:260], "overcast_patch", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}, 248),
-                    (rainy_patches[:640], "rainy_patch", {"category": "rainy_flooded_open", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}, 612),
-                ]
-
-                loaded_cnt = 0
-                for entry_list, tag, base_attrs, train_cutoff in cnr_sources:
-                    idx_valid = 0
-                    for entry in entry_list:
-                        im = _read_zip_img(entry)
-                        if im is None:
-                            continue
-                        med_luma = float(np.median(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)))
-                        attrs = dict(base_attrs)
-                        if med_luma < 45.0:
-                            attrs["category"] = "open_dark_night"
-                            attrs["lighting_night_safety"] = "Dark / No Lighting"
-                        if idx_valid < train_cutoff:
-                            train_items.append((im, attrs))
-                        else:
-                            test_items.append((im, attrs))
-                        idx_valid += 1
-                        loaded_cnt += 1
-                print(f"[Land4Section] Loaded {loaded_cnt} genuine CNRPark+EXT real images from archive.zip.")
-
-        return train_items, test_items
+        rng.shuffle(train_records)
+        rng.shuffle(test_records)
+        print(f"[Land4Section] Category distribution across streamed dataset: {cat_counts}")
+        return train_records, test_records
 
     def build_and_save_dataset(self, force_rebuild: bool = False) -> Dict[str, Any]:
         """
-        Builds and persists an exact 10,000-image training dataset and 400-image testing dataset
-        under backend/ml_pipeline/datasets/land_4section/ (train/ and test/) with manifest.json.
-        Balances real photography (archive.zip CNRPark+EXT + local lots) with diverse covered/muddy scenes.
+        Builds and persists the full multi-dataset training & testing splits under
+        backend/ml_pipeline/datasets/land_4section/ (train/ and test/) with manifest.json.
+        Streams every valid sample across archive.zip (~161,827 images), local footage, and covered/mud scenes.
         """
         train_dir = os.path.join(LAND_DATASET_DIR, "train")
         test_dir = os.path.join(LAND_DATASET_DIR, "test")
@@ -889,10 +955,11 @@ class Land4SectionEvaluator:
                 with open(LAND_MANIFEST_PATH, "r", encoding="utf-8") as f:
                     manifest = json.load(f)
                 if (
-                    manifest.get("train_count") == 10000
-                    and manifest.get("test_count") == 400
-                    and len(glob.glob(os.path.join(train_dir, "*.jpg"))) == 10000
-                    and len(glob.glob(os.path.join(test_dir, "*.jpg"))) == 400
+                    manifest.get("full_dataset_version") == 2
+                    and manifest.get("train_count", 0) > 100000
+                    and manifest.get("train_count") == len(manifest.get("train", []))
+                    and manifest.get("test_count") == len(manifest.get("test", []))
+                    and os.path.exists(os.path.join(LAND_DATASET_DIR, manifest["train"][0]["file"]))
                 ):
                     return manifest
             except Exception:
@@ -907,76 +974,20 @@ class Land4SectionEvaluator:
         os.makedirs(train_dir, exist_ok=True)
         os.makedirs(test_dir, exist_ok=True)
 
-        print("[Land4Section] Building 10,000 training images + 400 testing images dataset...")
-        rng_train = np.random.default_rng(42)
-        rng_test = np.random.default_rng(2026)
+        print("[Land4Section] Building FULL multi-source dataset (all samples, zero 10k cap)...")
+        train_records, test_records = self._stream_all_datasets(train_dir, test_dir)
 
-        real_train, real_test = self._collect_real_dataset()
-
-        categories_all = (
-            "open_muddy_unpaved",
-            "open_dark_night",
-            "covered_clean_garage",
-            "covered_dim_garage",
-            "open_paved_daylight",
-            "rainy_flooded_open",
-        )
-
-        def _balance_split(real_items: List[Tuple[np.ndarray, Dict[str, Any]]], total_target: int, rng_split: np.random.Generator):
-            # Cap real items per category to max ~25% of split so all 6 scene classes remain well balanced
-            max_real_per_cat = max(40, int(total_target * 0.25))
-            rng_split.shuffle(real_items)
-            selected: List[Tuple[np.ndarray, Dict[str, Any]]] = []
-            counts = {c: 0 for c in categories_all}
-            for im, attrs in real_items:
-                cat = attrs.get("category", "open_paved_daylight")
-                if counts.get(cat, 0) < max_real_per_cat:
-                    selected.append((im, attrs))
-                    counts[cat] = counts.get(cat, 0) + 1
-            if len(selected) > total_target:
-                selected = selected[:total_target]
-            # Fill remaining budget across under-represented categories proportionally
-            deficit = max(0, total_target - len(selected))
-            if deficit > 0:
-                target_per_cat = total_target // len(categories_all)
-                need_map = {c: max(0, target_per_cat - counts.get(c, 0)) for c in categories_all}
-                need_sum = sum(need_map.values())
-                if need_sum < deficit:
-                    for c in categories_all:
-                        need_map[c] += (deficit - need_sum) // len(categories_all) + 2
-                synth = _generate_balanced_synthetic_lots(rng_split, per_cat_counts=need_map)
-                rng_split.shuffle(synth)
-                selected.extend(synth[:deficit])
-            rng_split.shuffle(selected)
-            return selected[:total_target]
-
-        all_train = _balance_split(real_train, 10000, rng_train)
-        all_test = _balance_split(real_test, 400, rng_test)
-
-        def _write_split(items: List[Tuple[np.ndarray, Dict[str, Any]]], split_name: str, out_dir: str) -> List[Dict[str, Any]]:
-            records = []
-            for idx, (img, attrs) in enumerate(items):
-                fname = f"{split_name}_{idx:05d}_{attrs.get('category', 'lot')}.jpg"
-                fpath = os.path.join(out_dir, fname)
-                cv2.imwrite(fpath, img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-                targets = extract_visual_targets(img, site_attrs=attrs)
-                records.append({
-                    "file": os.path.join(split_name, fname),
-                    "attrs": attrs,
-                    "scores": targets["scores"],
-                    "classes": targets["classes"],
-                })
-                if (idx + 1) % 2000 == 0:
-                    print(f"[Land4Section] Saved {idx + 1}/{len(items)} {split_name} images...")
-            return records
-
-        train_records = _write_split(all_train, "train", train_dir)
-        test_records = _write_split(all_test, "test", test_dir)
+        cat_counts_train: Dict[str, int] = {}
+        for r in train_records:
+            c = r.get("attrs", {}).get("category", "other")
+            cat_counts_train[c] = cat_counts_train.get(c, 0) + 1
 
         manifest = {
+            "full_dataset_version": 2,
             "train_count": len(train_records),
             "test_count": len(test_records),
             "total_count": len(train_records) + len(test_records),
+            "train_category_counts": cat_counts_train,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "train": train_records,
             "test": test_records,
@@ -984,16 +995,37 @@ class Land4SectionEvaluator:
         with open(LAND_MANIFEST_PATH, "w", encoding="utf-8") as f:
             json.dump(manifest, f)
 
-        print(f"[Land4Section] Dataset ready: {manifest['train_count']} training images, {manifest['test_count']} testing images at {LAND_DATASET_DIR}")
+        print(
+            f"[Land4Section] Full dataset ready: {manifest['train_count']} training images, "
+            f"{manifest['test_count']} testing images at {LAND_DATASET_DIR}"
+        )
         return manifest
 
-    def train_base_model(self, epochs: int = 8, force_rebuild_dataset: bool = False) -> Dict[str, Any]:
-        """Fine-tunes MobileNetV2 + 4-section heads on 10,000 training images and evaluates on 400 testing images."""
+    def train_base_model(self, epochs: int = 4, force_rebuild_dataset: bool = False) -> Dict[str, Any]:
+        """Fine-tunes MobileNetV2 + 4-section heads on ALL dataset samples and evaluates on full held-out test split."""
         t0 = time.time()
         manifest = self.build_and_save_dataset(force_rebuild=force_rebuild_dataset)
 
-        train_ds = LandManifestDataset(LAND_DATASET_DIR, manifest["train"], img_size=128)
-        test_ds = LandManifestDataset(LAND_DATASET_DIR, manifest["test"], img_size=128)
+        train_records = manifest["train"]
+        test_records = manifest["test"]
+
+        # Smooth inverse-sqrt category weights so 100% of real samples train cleanly while minority scenes stay sharp
+        cat_counts: Dict[str, int] = {}
+        for r in train_records:
+            c = r.get("attrs", {}).get("category", "open_paved_daylight")
+            cat_counts[c] = cat_counts.get(c, 0) + 1
+        counts_sorted = sorted(cat_counts.values())
+        ref_count = counts_sorted[len(counts_sorted) // 2] if counts_sorted else 1
+        cat_weights = {
+            c: float(np.clip((ref_count / max(1, cnt)) ** 0.5, 0.65, 4.0))
+            for c, cnt in cat_counts.items()
+        }
+        raw_weights = [cat_weights.get(r.get("attrs", {}).get("category", "open_paved_daylight"), 1.0) for r in train_records]
+        mean_w = float(np.mean(raw_weights)) if raw_weights else 1.0
+        sample_weights = [w / max(1e-6, mean_w) for w in raw_weights]
+
+        train_ds = LandManifestDataset(LAND_DATASET_DIR, train_records, img_size=128, sample_weights=sample_weights)
+        test_ds = LandManifestDataset(LAND_DATASET_DIR, test_records, img_size=128)
         train_loader = DataLoader(train_ds, batch_size=64, shuffle=True, num_workers=0)
         test_loader = DataLoader(test_ds, batch_size=64, shuffle=False, num_workers=0)
 
@@ -1010,37 +1042,55 @@ class Land4SectionEvaluator:
         self.model.shared_proj.train()
         self.model.heads.train()
 
-        mse_fn = nn.SmoothL1Loss()
-        ce_fn = nn.CrossEntropyLoss()
+        mse_fn = nn.SmoothL1Loss(reduction="none")
+        ce_fn = nn.CrossEntropyLoss(reduction="none")
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
-        optimizer = optim.AdamW(trainable_params, lr=0.0015, weight_decay=1e-4)
+        optimizer = optim.AdamW(trainable_params, lr=0.0012, weight_decay=1e-4)
         scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
         n_train = len(train_ds)
         n_test = len(test_ds)
+        total_batches = max(1, len(train_loader))
         epoch_losses = []
 
         for ep in range(epochs):
             ep_t0 = time.time()
             ep_loss = 0.0
             steps = 0
-            for bx, b_scores, b_cls in train_loader:
+            for batch in train_loader:
+                bx, b_scores, b_cls, b_w = batch
                 bx = bx.to(self.device)
                 b_scores = b_scores.to(self.device)
                 b_cls = b_cls.to(self.device)
+                b_w = b_w.to(self.device)
                 optimizer.zero_grad()
                 preds = self.model(bx)
                 loss = torch.tensor(0.0, device=self.device)
                 for s_idx, s in enumerate(SECTIONS):
-                    loss = loss + 3.0 * mse_fn(preds[s]["score"], b_scores[:, s_idx]) + 0.30 * ce_fn(preds[s]["cls"], b_cls[:, s_idx])
+                    s_mse = mse_fn(preds[s]["score"], b_scores[:, s_idx]) * b_w
+                    s_ce = ce_fn(preds[s]["cls"], b_cls[:, s_idx]) * b_w
+                    loss = loss + 3.0 * s_mse.mean() + 0.30 * s_ce.mean()
                 loss.backward()
                 optimizer.step()
                 ep_loss += float(loss.item())
                 steps += 1
+                if steps % 500 == 0:
+                    print(
+                        f"  [Epoch {ep + 1}/{epochs}] step {steps}/{total_batches} "
+                        f"| avg_loss={ep_loss / steps:.4f} ({time.time() - ep_t0:.1f}s)"
+                    )
             scheduler.step()
             avg_l = ep_loss / max(1, steps)
             epoch_losses.append(round(avg_l, 4))
             print(f"[Land4Section] Epoch {ep + 1}/{epochs} ({n_train} train imgs) - Loss: {avg_l:.4f} ({time.time() - ep_t0:.1f}s)")
+
+            # Checkpoint at the end of every epoch
+            self.meta["pretrained_samples"] = n_train
+            self.meta["test_samples"] = n_test
+            self.meta["total_images_trained"] = n_train
+            self.meta["last_training_loss"] = epoch_losses[-1]
+            self.meta["last_trained_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self._save_state()
 
         self.model.eval()
 
@@ -1076,6 +1126,7 @@ class Land4SectionEvaluator:
         self.meta["last_training_loss"] = epoch_losses[-1]
         self.meta["test_mae_per_section"] = test_mae_per_sec
         self.meta["test_acc_per_section"] = test_acc_per_sec
+        self.meta["train_category_counts"] = cat_counts
         self.meta["last_trained_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.meta["architecture"] = "MobileNetV2 + LayerNorm 4-Head CNN"
         self._save_state()
@@ -1422,5 +1473,5 @@ class Land4SectionEvaluator:
 
 if __name__ == "__main__":
     evaluator = Land4SectionEvaluator.get_instance()
-    report = evaluator.train_base_model(epochs=8, force_rebuild_dataset=True)
-    print("Fine-tuned base model (10,000 train / 400 test):", report)
+    report = evaluator.train_base_model(epochs=4, force_rebuild_dataset=True)
+    print("Trained full dataset model:", report)
