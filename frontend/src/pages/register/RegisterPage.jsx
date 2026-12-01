@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { Mail, Lock, Eye, EyeOff, User, Phone, ShieldCheck, ArrowRight, UserPlus, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Mail, Lock, Eye, EyeOff, User, Phone, ShieldCheck, ArrowRight, ArrowLeft, Home, UserPlus, CheckCircle2, AlertCircle } from 'lucide-react';
 import { registerUser } from '../../services/authService';
 
-export default function RegisterPage({ onNavigateToLogin }) {
+export default function RegisterPage({ onNavigateToLogin, onNavigateToFinder }) {
   const [formData, setFormData] = useState({
     fullName: '',
     phone: '',
@@ -81,6 +81,27 @@ export default function RegisterPage({ onNavigateToLogin }) {
   return (
     <div className="auth-wrapper wide-card">
       <div className="auth-card">
+        {onNavigateToFinder && (
+          <div style={{ marginBottom: '0.75rem' }}>
+            <button
+              type="button"
+              onClick={onNavigateToFinder}
+              className="switch-btn"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+                fontSize: '0.85rem',
+                fontWeight: 600,
+                color: '#1d4ed8',
+                textDecoration: 'none'
+              }}
+            >
+              <ArrowLeft size={15} />
+              <span>Back to Home</span>
+            </button>
+          </div>
+        )}
         <div className="brand-header">
           <div className="brand-badge">
             <UserPlus size={16} />
@@ -252,6 +273,34 @@ export default function RegisterPage({ onNavigateToLogin }) {
             Log in here
           </button>
         </div>
+
+        {onNavigateToFinder && (
+          <div style={{ marginTop: '1.25rem', paddingTop: '1.25rem', borderTop: '1px solid var(--border-color)', textAlign: 'center' }}>
+            <button
+              type="button"
+              onClick={onNavigateToFinder}
+              style={{
+                width: '100%',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.5rem',
+                background: '#eff6ff',
+                border: '1px solid #bfdbfe',
+                color: '#1d4ed8',
+                padding: '0.7rem 1rem',
+                borderRadius: 'var(--radius-md)',
+                fontSize: '0.88rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                transition: 'all 0.2s ease',
+              }}
+            >
+              <Home size={16} />
+              <span>Go to Home Page (Find Parking)</span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

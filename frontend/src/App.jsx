@@ -95,7 +95,10 @@ export default function App() {
       {currentPage === 'login' && (
         <LoginPage
           onNavigateToRegister={() => setCurrentPage('register')}
-          onNavigateToFinder={() => setCurrentPage('finder')}
+          onNavigateToFinder={() => {
+            setReturnPageAfterAuth(null);
+            setCurrentPage('finder');
+          }}
           onLoginSuccess={handleLoginSuccess}
         />
       )}
@@ -103,7 +106,10 @@ export default function App() {
       {currentPage === 'register' && (
         <RegisterPage
           onNavigateToLogin={() => setCurrentPage('login')}
-          onNavigateToFinder={() => setCurrentPage('finder')}
+          onNavigateToFinder={() => {
+            setReturnPageAfterAuth(null);
+            setCurrentPage('finder');
+          }}
         />
       )}
     </>
