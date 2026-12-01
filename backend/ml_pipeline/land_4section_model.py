@@ -4,6 +4,7 @@ import time
 import glob
 import base64
 import random
+import zipfile
 from typing import Dict, Any, Optional, List, Tuple
 
 import cv2
@@ -15,6 +16,8 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import models
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(BASE_DIR))
+ARCHIVE_ZIP_PATH = os.path.join(PROJECT_ROOT, "archive.zip")
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 DATASETS_DIR = os.path.join(BASE_DIR, "datasets")
 LAND_DATASET_DIR = os.path.join(DATASETS_DIR, "land_4section")
@@ -196,12 +199,19 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
     earthy_color = (g_lab[:, :, 1].astype(np.float32) > 130) & (g_lab[:, :, 2].astype(np.float32) > 138) & (g_hsv[:, :, 1] > 42)
     mud_textured = earthy_color & (local_roughness > 7.5)
     mud_ratio = float(np.mean(mud_textured))
-    # Also detect heavily saturated brown/green organic soil/grass patches
-    organic_soil_ratio = float(np.mean((g_hsv[:, :, 0] >= 12) & (g_hsv[:, :, 0] <= 55) & (g_hsv[:, :, 1] > 90) & (g_hsv[:, :, 2] > 35)))
-    effective_mud_ratio = min(1.0, mud_ratio * 1.4 + organic_soil_ratio * 0.65)
+    # Detect warm brown/tan mud/soil hues (H 6..21) separately from sunlit yellow-green lawn medians (H 22..62)
+    brown_soil_ratio = float(np.mean((g_hsv[:, :, 0] >= 6) & (g_hsv[:, :, 0] <= 21) & (g_lab[:, :, 1].astype(np.float32) > 129.0) & (g_hsv[:, :, 1] > 55) & (g_hsv[:, :, 2] > 28)))
+    rough_green_overgrowth = float(np.mean((g_hsv[:, :, 0] > 32) & (g_hsv[:, :, 0] <= 62) & (g_hsv[:, :, 1] > 95) & (local_roughness > 11.0)))
 
     # Smoothness of paved concrete/asphalt floor (only reliable when not pitch-dark)
-    clean_floor_ratio = float(np.mean((local_roughness < 14.0) & (g_hsv[:, :, 1] < 65) & (g_gray > 32)))
+    clean_floor_mask = ((local_roughness < 14.0) & (g_hsv[:, :, 1] < 65) & (g_gray > 32)) | (
+        (local_roughness < 10.0) & (g_hsv[:, :, 1] < 85) & (np.abs(g_lab[:, :, 1].astype(np.float32) - 128.0) < 6.0) & (g_gray > 45)
+    )
+    clean_floor_ratio = float(np.mean(clean_floor_mask))
+    effective_mud_ratio = min(1.0, mud_ratio * 1.3 + brown_soil_ratio * 0.65 + rough_green_overgrowth * 0.25)
+    # Landscaped trees/medians alongside clearly paved parking bays are not unpaved mud lots
+    if clean_floor_ratio > 0.20:
+        effective_mud_ratio *= max(0.28, 1.0 - (clean_floor_ratio - 0.20) * 1.4)
     clutter_index = float(np.std(g_lap))
 
     sanitation_img_score = (
@@ -274,11 +284,14 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
     upper_gray = gray[:upper_h, :]
     upper_bright_fixtures = float(np.mean(upper_gray > 205))
     upper_dark_ceiling = float(np.mean(upper_gray <= 95))
+    top_band_hsv = hsv[:max(1, int(h * 0.28)), :, :]
+    top_foliage_ratio = float(np.mean((top_band_hsv[:, :, 0] >= 15) & (top_band_hsv[:, :, 0] <= 85) & (top_band_hsv[:, :, 1] > 42)))
     upper_shaded_ceiling = float(np.mean(gray[:max(1, int(h * 0.24)), :] < 130))
     ceiling_darker_than_floor = float(np.mean(gray[:max(1, int(h * 0.18)), :])) < (float(np.mean(g_gray)) * 0.90)
 
-    # Covered garage / shed indicator: ceiling lights in shaded ceiling OR roof overhang blocking sky
-    is_indoor_covered = (
+    # Covered garage / shed indicator: ceiling lights in neutral shaded ceiling OR roof overhang blocking sky
+    # (Excludes elevated outdoor cameras bordered by green/autumn trees or grass in upper region)
+    is_indoor_covered = top_foliage_ratio < 0.14 and (
         (
             0.003 <= upper_bright_fixtures <= 0.22
             and upper_dark_ceiling > 0.30
@@ -290,12 +303,14 @@ def extract_visual_targets(img_bgr: np.ndarray, site_attrs: Optional[Dict[str, A
             and sky_exposure_ratio < 0.16
             and avg_luma > 34.0
             and effective_mud_ratio < 0.12
+            and top_foliage_ratio < 0.09
         )
         or (
             upper_shaded_ceiling > 0.65
             and sky_exposure_ratio < 0.08
             and avg_luma > 38.0
             and effective_mud_ratio < 0.10
+            and top_foliage_ratio < 0.08
         )
     )
     canopy_cover_pct = 85.0 if is_indoor_covered else max(0.0, min(40.0, (1.0 - sky_exposure_ratio) * 28.0 - 8.0))
@@ -470,7 +485,11 @@ def _add_scene_cars(img: np.ndarray, floor_y: int, rng: np.random.Generator, cou
         _draw_parked_vehicle(img, cx, cy, cw, ch, col, rng)
 
 
-def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int = 18) -> List[Tuple[np.ndarray, Dict[str, Any]]]:
+def _generate_balanced_synthetic_lots(
+    rng: np.random.Generator,
+    per_class: int = 18,
+    per_cat_counts: Optional[Dict[str, int]] = None,
+) -> List[Tuple[np.ndarray, Dict[str, Any]]]:
     """
     Generates diverse, physically realistic parking lot training scenes covering conditions
     across 6 categories — including parked cars in both covered garages and open lots —
@@ -478,9 +497,11 @@ def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int =
     """
     samples: List[Tuple[np.ndarray, Dict[str, Any]]] = []
     H, W = 192, 192
+    def _n(cat: str) -> int:
+        return int(per_cat_counts.get(cat, per_class)) if per_cat_counts is not None else per_class
 
     # 1. Muddy / Unpaved / Debris Open Plots (Poor Sanitation, Poor Rain, Open)
-    for _ in range(per_class):
+    for _ in range(_n("open_muddy_unpaved")):
         img = np.zeros((H, W, 3), dtype=np.uint8)
         sky_val = int(rng.integers(185, 235))
         img[:50, :] = (sky_val, sky_val - 6, sky_val - 14)
@@ -498,7 +519,7 @@ def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int =
         samples.append((img, attrs))
 
     # 2. Pitch-Dark / Poorly Lit Open Lots (Low Lighting, Uncovered Rain Risk)
-    for _ in range(per_class):
+    for _ in range(_n("open_dark_night")):
         base = int(rng.integers(10, 36))
         img = np.full((H, W, 3), base, dtype=np.int16)
         img = np.clip(img + rng.integers(-6, 9, (H, W, 3)), 0, 255).astype(np.uint8)
@@ -512,7 +533,7 @@ def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int =
         samples.append((img, attrs))
 
     # 3. Covered Indoor Well-Lit Clean Garages & Roofed Sheds (High Sanitation, High Lighting, High Rain Security)
-    for _ in range(per_class):
+    for _ in range(_n("covered_clean_garage")):
         floor_shade = int(rng.integers(92, 138))
         img = np.full((H, W, 3), (floor_shade, floor_shade + 3, floor_shade + 5), dtype=np.uint8)
         ceil_shade = int(rng.integers(40, 88))
@@ -537,7 +558,7 @@ def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int =
         samples.append((img, attrs))
 
     # 4. Covered Dimly-Lit Indoor Garages / Carports (Clean Concrete, Dim Lighting, High Rain Security)
-    for _ in range(per_class):
+    for _ in range(_n("covered_dim_garage")):
         floor_shade = int(rng.integers(50, 76))
         img = np.full((H, W, 3), (floor_shade, floor_shade + 4, floor_shade + 8), dtype=np.uint8)
         ceil_h = int(rng.integers(58, 72))
@@ -554,7 +575,7 @@ def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int =
         samples.append((img, attrs))
 
     # 5. Open-Air Clean Concrete Lot Under Clear Sky (High Sanitation, High Lighting, Open Rain Exposure)
-    for _ in range(per_class):
+    for _ in range(_n("open_paved_daylight")):
         con_val = int(rng.integers(126, 160))
         img = np.full((H, W, 3), (con_val, con_val + 2, con_val + 4), dtype=np.uint8)
         sky_b = int(rng.integers(205, 238))
@@ -570,7 +591,7 @@ def _generate_balanced_synthetic_lots(rng: np.random.Generator, per_class: int =
         samples.append((img, attrs))
 
     # 6. Rainy / Flooded Open Lot (Wet Puddles, Overcast Sky, Low Rain Security)
-    for _ in range(per_class):
+    for _ in range(_n("rainy_flooded_open")):
         img = np.zeros((H, W, 3), dtype=np.uint8)
         ov_sky = int(rng.integers(194, 228))
         sky_h = int(rng.integers(46, 58))
@@ -777,12 +798,88 @@ class Land4SectionEvaluator:
                     test_items.append(item)
             cap.release()
 
+        # Real CNRPark+EXT dataset from user-provided archive.zip (~4,100+ real photos & bay patches)
+        if os.path.exists(ARCHIVE_ZIP_PATH):
+            print(f"[Land4Section] Sampling real diverse multi-camera parking scenes from {os.path.basename(ARCHIVE_ZIP_PATH)}...")
+            with zipfile.ZipFile(ARCHIVE_ZIP_PATH, "r") as zf:
+                names = zf.namelist()
+                full_imgs = [
+                    n for n in names
+                    if n.startswith("CNR-EXT_FULL_IMAGE_1000x750/FULL_IMAGE_1000x750/") and n.lower().endswith(".jpg")
+                ]
+                ext_patches = [
+                    n for n in names
+                    if n.startswith("CNR-EXT-Patches-150x150/PATCHES/") and n.lower().endswith(".jpg")
+                ]
+                cnr_patches = [
+                    n for n in names
+                    if n.startswith("CNRPark-Patches-150x150/") and n.lower().endswith(".jpg")
+                ]
+
+                def _read_zip_img(entry_name: str) -> Optional[np.ndarray]:
+                    arr = np.frombuffer(zf.read(entry_name), np.uint8)
+                    im = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if im is None:
+                        return None
+                    # Skip corrupted/blank sensor night blackouts
+                    if float(np.mean(im)) < 14.0:
+                        return None
+                    return cv2.resize(im, (192, 192))
+
+                sunny_full = sorted([n for n in full_imgs if "/SUNNY/" in n])
+                overcast_full = sorted([n for n in full_imgs if "/OVERCAST/" in n])
+                rainy_full = sorted([n for n in full_imgs if "/RAINY/" in n])
+
+                sunny_patches = [n for n in ext_patches if "/SUNNY/" in n]
+                overcast_patches = [n for n in ext_patches if "/OVERCAST/" in n]
+                rainy_patches = [n for n in ext_patches if "/RAINY/" in n]
+
+                rng.shuffle(sunny_full)
+                rng.shuffle(overcast_full)
+                rng.shuffle(rainy_full)
+                rng.shuffle(sunny_patches)
+                rng.shuffle(overcast_patches)
+                rng.shuffle(rainy_patches)
+                rng.shuffle(cnr_patches)
+
+                cnr_sources = [
+                    # Full multi-camera 1000x750 views (~2,600 train + 115 test)
+                    (sunny_full[:880], "sunny_full", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}, 840),
+                    (overcast_full[:720], "overcast_full", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}, 685),
+                    (rainy_full[:1040], "rainy_full", {"category": "rainy_flooded_open", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}, 995),
+                    # Single-bay 150x150 patches with & without cars (~1,400 train + 65 test)
+                    (sunny_patches[:380] + cnr_patches[:180], "sunny_patch", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Bright Floodlights & CCTV", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}, 535),
+                    (overcast_patches[:260], "overcast_patch", {"category": "open_paved_daylight", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Adequate Drainage", "security_fencing": "Partial Fencing"}, 248),
+                    (rainy_patches[:640], "rainy_patch", {"category": "rainy_flooded_open", "surface_condition": "Asphalt", "lighting_night_safety": "Moderate Streetlight", "water_drainage": "Needs Drainage Upgrade", "security_fencing": "Partial Fencing"}, 612),
+                ]
+
+                loaded_cnt = 0
+                for entry_list, tag, base_attrs, train_cutoff in cnr_sources:
+                    idx_valid = 0
+                    for entry in entry_list:
+                        im = _read_zip_img(entry)
+                        if im is None:
+                            continue
+                        med_luma = float(np.median(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)))
+                        attrs = dict(base_attrs)
+                        if med_luma < 45.0:
+                            attrs["category"] = "open_dark_night"
+                            attrs["lighting_night_safety"] = "Dark / No Lighting"
+                        if idx_valid < train_cutoff:
+                            train_items.append((im, attrs))
+                        else:
+                            test_items.append((im, attrs))
+                        idx_valid += 1
+                        loaded_cnt += 1
+                print(f"[Land4Section] Loaded {loaded_cnt} genuine CNRPark+EXT real images from archive.zip.")
+
         return train_items, test_items
 
     def build_and_save_dataset(self, force_rebuild: bool = False) -> Dict[str, Any]:
         """
         Builds and persists an exact 10,000-image training dataset and 400-image testing dataset
         under backend/ml_pipeline/datasets/land_4section/ (train/ and test/) with manifest.json.
+        Balances real photography (archive.zip CNRPark+EXT + local lots) with diverse covered/muddy scenes.
         """
         train_dir = os.path.join(LAND_DATASET_DIR, "train")
         test_dir = os.path.join(LAND_DATASET_DIR, "test")
@@ -816,17 +913,45 @@ class Land4SectionEvaluator:
 
         real_train, real_test = self._collect_real_dataset()
 
-        needed_synth_train = max(0, 10000 - len(real_train))
-        per_class_train = (needed_synth_train // 6) + 1
-        synth_train = _generate_balanced_synthetic_lots(rng_train, per_class=per_class_train)
-        rng_train.shuffle(synth_train)
-        all_train = (real_train + synth_train[:needed_synth_train])[:10000]
+        categories_all = (
+            "open_muddy_unpaved",
+            "open_dark_night",
+            "covered_clean_garage",
+            "covered_dim_garage",
+            "open_paved_daylight",
+            "rainy_flooded_open",
+        )
 
-        needed_synth_test = max(0, 400 - len(real_test))
-        per_class_test = (needed_synth_test // 6) + 1
-        synth_test = _generate_balanced_synthetic_lots(rng_test, per_class=per_class_test)
-        rng_test.shuffle(synth_test)
-        all_test = (real_test + synth_test[:needed_synth_test])[:400]
+        def _balance_split(real_items: List[Tuple[np.ndarray, Dict[str, Any]]], total_target: int, rng_split: np.random.Generator):
+            # Cap real items per category to max ~25% of split so all 6 scene classes remain well balanced
+            max_real_per_cat = max(40, int(total_target * 0.25))
+            rng_split.shuffle(real_items)
+            selected: List[Tuple[np.ndarray, Dict[str, Any]]] = []
+            counts = {c: 0 for c in categories_all}
+            for im, attrs in real_items:
+                cat = attrs.get("category", "open_paved_daylight")
+                if counts.get(cat, 0) < max_real_per_cat:
+                    selected.append((im, attrs))
+                    counts[cat] = counts.get(cat, 0) + 1
+            if len(selected) > total_target:
+                selected = selected[:total_target]
+            # Fill remaining budget across under-represented categories proportionally
+            deficit = max(0, total_target - len(selected))
+            if deficit > 0:
+                target_per_cat = total_target // len(categories_all)
+                need_map = {c: max(0, target_per_cat - counts.get(c, 0)) for c in categories_all}
+                need_sum = sum(need_map.values())
+                if need_sum < deficit:
+                    for c in categories_all:
+                        need_map[c] += (deficit - need_sum) // len(categories_all) + 2
+                synth = _generate_balanced_synthetic_lots(rng_split, per_cat_counts=need_map)
+                rng_split.shuffle(synth)
+                selected.extend(synth[:deficit])
+            rng_split.shuffle(selected)
+            return selected[:total_target]
+
+        all_train = _balance_split(real_train, 10000, rng_train)
+        all_test = _balance_split(real_test, 400, rng_test)
 
         def _write_split(items: List[Tuple[np.ndarray, Dict[str, Any]]], split_name: str, out_dir: str) -> List[Dict[str, Any]]:
             records = []

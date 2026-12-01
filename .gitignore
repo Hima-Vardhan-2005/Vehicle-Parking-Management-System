@@ -21,6 +21,8 @@ frontend/.vite-temp/
 backend/instance/
 
 # Large generated ML datasets & training run artifacts
+archive.zip
+backend/ml_pipeline/datasets/cnrpark_ext/
 backend/ml_pipeline/datasets/land_4section/
 backend/ml_pipeline/datasets/yolo_parking/
 backend/ml_pipeline/datasets/unet_segmentation/
