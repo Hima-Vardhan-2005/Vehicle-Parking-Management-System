@@ -25,6 +25,7 @@ class LandAssessmentRequest(BaseModel):
     owner_name: Optional[str] = "Land Owner"
     contact_phone: Optional[str] = ""
     approx_area_sqft: Optional[float] = 1500.0
+    area_user_provided: Optional[bool] = False
     image_url: Optional[str] = None
     image_urls: Optional[List[str]] = None
     capture_mode: Optional[str] = "auto"
@@ -969,19 +970,30 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
 
     fencing = req.security_fencing or detected.get("security_fencing") or "Partial Fencing"
 
-    # Capacity & Revenue scaled from user-provided Area (falling back to single-shot estimate if omitted)
-    if req.approx_area_sqft and req.approx_area_sqft > 0:
-        area = float(req.approx_area_sqft)
-        area_source = "User Provided"
-    elif calculated_dims and calculated_dims.get("calculated_area_sqft"):
-        area = float(calculated_dims["calculated_area_sqft"])
-        area_source = f"Single-Shot Estimate ({calculated_dims['length_ft']}ft x {calculated_dims['width_ft']}ft)"
-    else:
-        area = 1500.0
-        area_source = "Default Estimate"
+    # Capacity & Revenue: if photo shows a single enclosed bay (and user hasn't overridden with a large lot size),
+    # report 1 car bay capacity accurately rather than applying default 1500 sq.ft.
+    is_single_bay = bool(calculated_dims and calculated_dims.get("is_single_slot"))
+    explicit_large_area = bool(req.area_user_provided and req.approx_area_sqft and req.approx_area_sqft >= 400)
 
-    car_capacity = max(1, int((area * 0.70) / 230))
-    bike_capacity = max(2, int((area * 0.25) / 35))
+    if is_single_bay and not explicit_large_area:
+        area = float(calculated_dims.get("calculated_area_sqft") or 162.0)
+        area_source = f"Single-Bay Vision Estimate ({calculated_dims['length_ft']}ft x {calculated_dims['width_ft']}ft)"
+        car_capacity = 1
+        bike_capacity = 2
+    else:
+        if req.approx_area_sqft and req.approx_area_sqft > 0:
+            area = float(req.approx_area_sqft)
+            area_source = "User Provided"
+        elif calculated_dims and calculated_dims.get("calculated_area_sqft"):
+            area = float(calculated_dims["calculated_area_sqft"])
+            area_source = f"Single-Shot Estimate ({calculated_dims['length_ft']}ft x {calculated_dims['width_ft']}ft)"
+        else:
+            area = 1500.0
+            area_source = "Default Estimate"
+
+        car_capacity = max(1, int((area * 0.70) / 230))
+        bike_capacity = max(2, int((area * 0.25) / 35))
+
     monthly_rev = int((car_capacity * 25 * 8 * 26) + (bike_capacity * 10 * 8 * 26))
 
     if four_sections_data:

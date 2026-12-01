@@ -107,16 +107,21 @@ class ParkingSpaceEvaluator:
             self.lighting_model.eval()
             print("[AI Evaluator] Lighting Analysis model loaded successfully.")
 
-        # 3. Load YOLO Parking Model
+        # 3. Load YOLO Parking Model & COCO Vehicle Detector
         yolo_path = os.path.join(MODELS_DIR, "yolo_parking.pt")
+        coco_yolo_path = os.path.join(MODELS_DIR, "yolov8n.pt")
         self.yolo_model = None
+        self.coco_model = None
         try:
             from ultralytics import YOLO
             if os.path.exists(yolo_path):
                 self.yolo_model = YOLO(yolo_path)
                 print("[AI Evaluator] YOLO Parking model loaded successfully.")
             else:
-                self.yolo_model = YOLO("yolov8n.pt")
+                self.yolo_model = YOLO(coco_yolo_path if os.path.exists(coco_yolo_path) else "yolov8n.pt")
+            if os.path.exists(coco_yolo_path):
+                self.coco_model = YOLO(coco_yolo_path)
+                print("[AI Evaluator] COCO Vehicle YOLO model loaded successfully.")
         except Exception as e:
             print(f"[AI Evaluator] Warning: could not load YOLO: {e}")
 
@@ -238,8 +243,49 @@ class ParkingSpaceEvaluator:
         detected_occupied_slots = 0
         detected_vehicles = 0
         annotated_boxes = []
+        coco_foreground_cars = []
 
-        if self.yolo_model is not None:
+        if self.coco_model is not None:
+            try:
+                coco_results = self.coco_model.predict(img, conf=0.25, verbose=False)
+                for cr in coco_results:
+                    for box in cr.boxes:
+                        cls_id = int(box.cls[0].item())
+                        cname = cr.names.get(cls_id, "")
+                        if cname in ("car", "truck", "bus", "motorcycle"):
+                            x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
+                            area_pct = ((x2 - x1) * (y2 - y1)) / max(1.0, float(W * H)) * 100.0
+                            cx_norm = ((x1 + x2) / 2.0) / max(1.0, float(W))
+                            coco_foreground_cars.append({
+                                "name": cname,
+                                "conf": float(box.conf[0].item()),
+                                "area_pct": area_pct,
+                                "cx_norm": cx_norm,
+                                "box": [int(x1), int(y1), int(x2), int(y2)],
+                            })
+            except Exception as e:
+                print(f"[AI Evaluator] COCO YOLO notice: {e}")
+
+        # Detect single enclosed parking bay (e.g., bay framed by left/right pillars + optional centered car)
+        edges = cv2.Canny(gray, 60, 160)
+        v_lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=60, minLineLength=max(20, int(H * 0.28)), maxLineGap=15)
+        left_pillars = 0
+        right_pillars = 0
+        if v_lines is not None:
+            for seg in v_lines.reshape(-1, 4):
+                sx1, sy1, sx2, sy2 = map(int, seg)
+                if abs(sx2 - sx1) < 14 and abs(sy2 - sy1) > H * 0.28:
+                    mx = (sx1 + sx2) / (2.0 * max(1, W))
+                    if mx < 0.26:
+                        left_pillars += 1
+                    elif mx > 0.74:
+                        right_pillars += 1
+
+        large_centered_cars = [c for c in coco_foreground_cars if 6.0 <= c["area_pct"] <= 65.0 and 0.22 <= c["cx_norm"] <= 0.78]
+        medium_plus_cars = [c for c in coco_foreground_cars if c["area_pct"] >= 4.0]
+        is_enclosed_single_bay = (left_pillars >= 1 and right_pillars >= 1 and len(medium_plus_cars) <= 1)
+
+        if self.yolo_model is not None and not is_enclosed_single_bay:
             try:
                 results = self.yolo_model.predict(img, conf=0.25, verbose=False)
                 for r in results:
@@ -267,8 +313,18 @@ class ParkingSpaceEvaluator:
             except Exception as e:
                 print(f"[AI Evaluator] Inference error in YOLO: {e}")
 
-        # Fallback to realistic calculated capacity if single image has minimal cues
-        if detected_empty_slots + detected_occupied_slots == 0:
+        if is_enclosed_single_bay:
+            if len(large_centered_cars) >= 1:
+                detected_vehicles = 1
+                detected_occupied_slots = 1
+                detected_empty_slots = 0
+                annotated_boxes = [{"class": "Vehicle", "confidence": round(large_centered_cars[0]["conf"], 2), "box": large_centered_cars[0]["box"]}]
+            else:
+                detected_vehicles = 0
+                detected_occupied_slots = 0
+                detected_empty_slots = 1
+                annotated_boxes = []
+        elif detected_empty_slots + detected_occupied_slots == 0:
             # Derive structured slots from segmentation area
             total_slots_estimated = max(4, int(parking_ground_coverage_pct / 5.5))
             detected_occupied_slots = int(total_slots_estimated * 0.45)
@@ -281,8 +337,11 @@ class ParkingSpaceEvaluator:
         # ------------------------------------------
         # 4. Computer-Vision Spatial Dimension & Boundary Calculation
         # ------------------------------------------
-        # Determine actual mode (single_slot vs aerial_lot)
-        is_single_slot = (capture_mode == "single_slot") or (capture_mode == "auto" and total_detected_slots <= 1 and parking_ground_coverage_pct < 60.0)
+        is_single_slot = (
+            (capture_mode == "single_slot")
+            or is_enclosed_single_bay
+            or (capture_mode == "auto" and total_detected_slots <= 1 and parking_ground_coverage_pct < 60.0)
+        )
 
         # Find contours of usable land parcel from segmentation mask
         seg_mask_full = cv2.resize((seg_binary * 255).astype(np.uint8), (W, H))
@@ -325,15 +384,14 @@ class ParkingSpaceEvaluator:
 
         # Mode-specific dimensions normalization
         if is_single_slot:
-            # Single slot close-up mode: standard car parking bay ~ 16-18ft length, 8-9ft width (~140-180 sq.ft)
-            length_ft = round(max(14.0, min(22.0, length_ft)), 1)
-            width_ft = round(max(7.5, min(12.0, width_ft)), 1)
+            # Single slot close-up mode: standard car parking bay ~ 16-20ft length, 8.5-10.5ft width
+            length_ft = round(max(16.0, min(20.0, length_ft)), 1)
+            width_ft = round(max(8.5, min(10.5, width_ft)), 1)
             calculated_area_sqft = round(length_ft * width_ft, 1)
             calculated_area_sqm = round(calculated_area_sqft / 10.7639, 2)
             length_m = round(length_ft / 3.28084, 2)
             width_m = round(width_ft / 3.28084, 2)
             total_detected_slots = 1
-            detected_empty_slots = 1 if detected_occupied_slots == 0 else 0
             mode_tag = "Single Individual Slot Mode"
         else:
             mode_tag = "Aerial / Wide Overview Mode"

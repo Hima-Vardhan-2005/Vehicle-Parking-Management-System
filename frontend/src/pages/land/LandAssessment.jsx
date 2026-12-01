@@ -30,6 +30,7 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
   });
 
   const [imagePreview, setImagePreview] = useState(null);
+  const [areaEdited, setAreaEdited] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [assessmentResult, setAssessmentResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
@@ -37,6 +38,9 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
     setFormData((prev) => ({ ...prev, [name]: value }));
+    if (name === 'approx_area_sqft') {
+      setAreaEdited(true);
+    }
   };
 
   const handleFileChange = (e) => {
@@ -81,6 +85,7 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
 
       const payload = {
         approx_area_sqft: parseFloat(formData.approx_area_sqft) || 1500,
+        area_user_provided: areaEdited,
         hill_slope_angle: formData.hill_slope_angle,
         image_url: imagePreview,
         image_urls: [imagePreview],
@@ -100,6 +105,7 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
   const resetForm = () => {
     setAssessmentResult(null);
     setImagePreview(null);
+    setAreaEdited(false);
     trainedOnUploadRef.current = false;
   };
 
@@ -311,7 +317,9 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
                 <Car size={24} />
               </div>
               <div>
-                <span className="metric-value">{assessmentResult.estimated_capacity_cars} Cars</span>
+                <span className="metric-value">
+                  {assessmentResult.estimated_capacity_cars} {assessmentResult.estimated_capacity_cars === 1 ? 'Car' : 'Cars'}
+                </span>
                 <span className="metric-sub">Estimated 4-Wheeler Bays</span>
               </div>
             </div>
@@ -321,7 +329,9 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
                 <Bike size={24} />
               </div>
               <div>
-                <span className="metric-value">{assessmentResult.estimated_capacity_bikes} Bikes</span>
+                <span className="metric-value">
+                  {assessmentResult.estimated_capacity_bikes} {assessmentResult.estimated_capacity_bikes === 1 ? 'Bike' : 'Bikes'}
+                </span>
                 <span className="metric-sub">Dedicated 2-Wheeler Bays</span>
               </div>
             </div>
