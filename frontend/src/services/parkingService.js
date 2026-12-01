@@ -697,30 +697,38 @@ export async function submitLandAssessmentApi(landData) {
   } catch (err) {
     console.warn('Backend offline, running local client assessment calculation:', err);
     // Offline simulation calculation
-    const area = landData.approx_area_sqft || 1200;
+    const area = landData.approx_area_sqft || 1500;
     const cars = Math.max(1, Math.floor((area * 0.70) / 230));
     const bikes = Math.max(2, Math.floor((area * 0.25) / 35));
     const monthlyRev = (cars * 25 * 8 * 26) + (bikes * 10 * 8 * 26);
 
-    let score = 82;
-    if (landData.road_access_width?.includes('Single')) score -= 15;
-    if (landData.surface_condition?.includes('Gravel')) score -= 15;
-    if (landData.hill_slope_angle?.includes('Moderate')) score -= 12;
+    const surface = landData.surface_condition || 'Paved Concrete';
+    const roadWidth = landData.road_access_width || 'Double Lane (> 16 ft)';
+    const slope = landData.hill_slope_angle || 'Gentle (0-10 deg)';
+    const lighting = landData.lighting_night_safety || 'Moderate Streetlight';
+    const fencing = landData.security_fencing || 'Partial Fencing';
+    const drainage = landData.water_drainage || 'Adequate Drainage';
 
-    const sanitationScore = landData.surface_condition?.includes('Concrete') ? 90 : landData.surface_condition?.includes('Asphalt') ? 82 : 60;
-    const lightingScore = landData.lighting_night_safety?.includes('Bright') ? 92 : landData.lighting_night_safety?.includes('Moderate') ? 74 : 48;
-    const rainScore = landData.water_drainage?.includes('Adequate') ? 84 : 52;
+    let score = 82;
+    if (roadWidth.includes('Single')) score -= 15;
+    if (surface.includes('Gravel')) score -= 15;
+    if (slope.includes('Moderate')) score -= 12;
+    if (slope.includes('Steep')) score -= 22;
+
+    const sanitationScore = surface.includes('Concrete') ? 90 : surface.includes('Asphalt') ? 82 : 60;
+    const lightingScore = lighting.includes('Bright') ? 92 : lighting.includes('Moderate') ? 74 : 48;
+    const rainScore = drainage.includes('Adequate') ? 84 : 52;
     const otherScore = score;
 
     const mockResult = {
       message: 'Assessment completed locally (Offline Mode)',
       assessment: {
         id: Date.now(),
-        land_title: landData.land_title,
-        locality: landData.locality,
-        address: landData.address,
-        owner_name: landData.owner_name,
-        contact_phone: landData.contact_phone,
+        land_title: landData.land_title || 'Parking Space Assessment',
+        locality: landData.locality || 'Aizawl',
+        address: landData.address || 'Uploaded Site',
+        owner_name: landData.owner_name || 'Land Owner',
+        contact_phone: landData.contact_phone || '',
         approx_area_sqft: area,
         image_url: landData.image_url,
         overall_score: score,
@@ -728,12 +736,12 @@ export async function submitLandAssessmentApi(landData) {
         estimated_capacity_cars: cars,
         estimated_capacity_bikes: bikes,
         estimated_monthly_revenue: monthlyRev,
-        surface_condition: landData.surface_condition,
-        road_access_width: landData.road_access_width,
-        hill_slope_angle: landData.hill_slope_angle,
-        lighting_night_safety: landData.lighting_night_safety,
-        security_fencing: landData.security_fencing,
-        water_drainage: landData.water_drainage,
+        surface_condition: surface,
+        road_access_width: roadWidth,
+        hill_slope_angle: slope,
+        lighting_night_safety: lighting,
+        security_fencing: fencing,
+        water_drainage: drainage,
         four_sections: {
           sanitation: {
             key: 'sanitation',
@@ -741,9 +749,9 @@ export async function submitLandAssessmentApi(landData) {
             score: sanitationScore,
             confidence: 84.0,
             status: sanitationScore >= 78 ? 'Clean & Hygienic' : 'Moderate Cleanliness',
-            summary: `Evaluated surface cleanliness for ${landData.surface_condition}.`,
+            summary: `Evaluated surface cleanliness for ${surface}.`,
             metrics: [
-              { label: 'Surface Type', value: landData.surface_condition || 'Paved Concrete' },
+              { label: 'Surface Type', value: surface },
               { label: 'Cleanliness Rating', value: `${sanitationScore}%` }
             ],
             recommendations: ['Schedule daily sweeping and place covered waste bins near exit.']
@@ -754,9 +762,9 @@ export async function submitLandAssessmentApi(landData) {
             score: lightingScore,
             confidence: 86.0,
             status: lightingScore >= 78 ? 'Optimal Illumination' : 'Moderate Visibility',
-            summary: `Evaluated night illumination: ${landData.lighting_night_safety}.`,
+            summary: `Evaluated night illumination: ${lighting}.`,
             metrics: [
-              { label: 'Lighting Setup', value: landData.lighting_night_safety || 'Moderate Streetlight' },
+              { label: 'Lighting Setup', value: lighting },
               { label: 'Visibility Score', value: `${lightingScore}%` }
             ],
             recommendations: ['Mount 50W solar LED motion-sensor floodlights for 24/7 visibility.']
@@ -767,9 +775,9 @@ export async function submitLandAssessmentApi(landData) {
             score: rainScore,
             confidence: 82.0,
             status: rainScore >= 78 ? 'Monsoon Protected' : 'Partial Rain Protection',
-            summary: `Evaluated storm runoff & rain shielding (${landData.water_drainage}).`,
+            summary: `Evaluated storm runoff & rain shielding (${drainage}).`,
             metrics: [
-              { label: 'Drainage Status', value: landData.water_drainage || 'Adequate Drainage' },
+              { label: 'Drainage Status', value: drainage },
               { label: 'Monsoon Safety', value: `${rainScore}%` }
             ],
             recommendations: ['Install overhead shed canopy and keep perimeter storm drains clear.']
@@ -780,10 +788,10 @@ export async function submitLandAssessmentApi(landData) {
             score: otherScore,
             confidence: 85.0,
             status: otherScore >= 78 ? 'Commercial Ready' : 'Standard / Minor Upgrades',
-            summary: `Road: ${landData.road_access_width} | Slope: ${landData.hill_slope_angle} | Fencing: ${landData.security_fencing}.`,
+            summary: `Road: ${roadWidth} | Slope: ${slope} | Fencing: ${fencing}.`,
             metrics: [
-              { label: 'Road Access', value: landData.road_access_width || 'Double Lane' },
-              { label: 'Security Fencing', value: landData.security_fencing || 'Partial Fencing' }
+              { label: 'Road Access', value: roadWidth },
+              { label: 'Security Fencing', value: fencing }
             ],
             recommendations: ['Add reflective parking bay lines, wheel stoppers, and entry CCTV.']
           }

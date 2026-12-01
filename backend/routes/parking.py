@@ -19,32 +19,32 @@ class BookSlotRequest(BaseModel):
     duration_hours: Optional[int] = 2
 
 class LandAssessmentRequest(BaseModel):
-    land_title: str
-    locality: str
-    address: str
+    land_title: Optional[str] = "Parking Space Assessment"
+    locality: Optional[str] = "Aizawl"
+    address: Optional[str] = "Uploaded Site"
     owner_name: Optional[str] = "Land Owner"
     contact_phone: Optional[str] = ""
-    approx_area_sqft: Optional[float] = 1200.0
+    approx_area_sqft: Optional[float] = 1500.0
     image_url: Optional[str] = None
     image_urls: Optional[List[str]] = None
-    capture_mode: Optional[str] = "auto" # 'single_slot', 'aerial_lot', or 'auto'
-    road_access_width: Optional[str] = "Double Lane (> 16 ft)"
-    surface_condition: Optional[str] = "Paved Concrete"
+    capture_mode: Optional[str] = "auto"
+    road_access_width: Optional[str] = None
+    surface_condition: Optional[str] = None
     hill_slope_angle: Optional[str] = "Gentle (0-10 deg)"
-    lighting_night_safety: Optional[str] = "Moderate Streetlight"
-    security_fencing: Optional[str] = "Partial Fencing"
-    water_drainage: Optional[str] = "Adequate Drainage"
+    lighting_night_safety: Optional[str] = None
+    security_fencing: Optional[str] = None
+    water_drainage: Optional[str] = None
     train_on_upload: Optional[bool] = False
 
 class TrainLandImageRequest(BaseModel):
     image_data: str
     epochs: Optional[int] = 5
-    road_access_width: Optional[str] = "Double Lane (> 16 ft)"
-    surface_condition: Optional[str] = "Paved Concrete"
+    road_access_width: Optional[str] = None
+    surface_condition: Optional[str] = None
     hill_slope_angle: Optional[str] = "Gentle (0-10 deg)"
-    lighting_night_safety: Optional[str] = "Moderate Streetlight"
-    security_fencing: Optional[str] = "Partial Fencing"
-    water_drainage: Optional[str] = "Adequate Drainage"
+    lighting_night_safety: Optional[str] = None
+    security_fencing: Optional[str] = None
+    water_drainage: Optional[str] = None
 
 # Pre-seeded realistic parking locations across Aizawl, Mizoram
 AIZAWL_PARKING_DATA = [
@@ -726,27 +726,103 @@ def complete_booking(booking_id: int, db: Session = Depends(get_db)):
 
 def evaluate_parking_feasibility(req: LandAssessmentRequest):
     """
-    Evaluates land image and parameters across critical hill-station parking criteria:
-    1. Road Access Width (Aizawl hill roads are steep & narrow)
-    2. Terrain Slope / Hill Gradient
-    3. Ground Surface Stability
-    4. Drainage & Monsoon Rain Runoff
-    5. Night Lighting & Safety
-    6. Fencing & Boundary Protection
+    Evaluates uploaded land image automatically across sanitation, lighting,
+    rain protection, surface, drainage, road access, and perimeter fencing,
+    combined with user-provided area and terrain inclination.
     """
     score = 100
     factors = []
     recommendations = []
 
-    # Factor 1: Road Access Width (Critical for Aizawl)
-    road = req.road_access_width or "Double Lane (> 16 ft)"
+    ai_vision_data = None
+    four_sections_data = None
+    training_report = None
+    site_attrs = {
+        k: v for k, v in {
+            "road_access_width": req.road_access_width,
+            "surface_condition": req.surface_condition,
+            "hill_slope_angle": req.hill_slope_angle,
+            "lighting_night_safety": req.lighting_night_safety,
+            "security_fencing": req.security_fencing,
+            "water_drainage": req.water_drainage,
+        }.items() if v
+    }
+    single_img = req.image_url or (req.image_urls[0] if req.image_urls and len(req.image_urls) > 0 else None)
+
+    calculated_dims = None
+    if single_img:
+        if req.train_on_upload:
+            try:
+                from ml_pipeline.land_4section_model import Land4SectionEvaluator
+                four_eval = Land4SectionEvaluator.get_instance()
+                training_report = four_eval.train_on_uploaded_image(single_img, site_attrs=site_attrs, epochs=4)
+            except Exception as e:
+                print(f"[4-Section Online Train] Notice: {e}")
+
+        try:
+            from ml_pipeline.parking_evaluator import ParkingSpaceEvaluator
+            evaluator = ParkingSpaceEvaluator.get_instance()
+
+            ai_eval = evaluator.evaluate_parking_image(single_img, capture_mode="auto", site_attrs=site_attrs)
+            ai_vision_data = ai_eval
+            four_sections_data = ai_eval.get("four_sections")
+            calculated_dims = ai_eval.get("image_dimensions_calculated")
+
+            light_score = ai_eval["lighting_analysis"]["lighting_safety_score"]
+            factors.append({
+                "name": f"AI Lighting Analysis ({ai_eval['lighting_analysis']['category']})",
+                "score": light_score,
+                "status": "Safe" if light_score >= 80 else ("Moderate" if light_score >= 60 else "Dim/At Risk"),
+                "category": "Deep Learning Vision",
+                "notes": ai_eval["lighting_analysis"]["recommendation"]
+            })
+
+            unet_cov = ai_eval["unet_segmentation"]["parking_ground_coverage_pct"]
+            factors.append({
+                "name": f"AI U-Net Parking Space Delineation ({unet_cov}% coverage)",
+                "score": ai_eval["unet_segmentation"]["boundary_clarity_score"],
+                "status": "High Usability" if unet_cov > 35 else "Irregular/Narrow",
+                "category": "Deep Learning Vision",
+                "notes": f"Surface: {ai_eval['unet_segmentation']['surface_suitability']}."
+            })
+
+            yolo_empty = ai_eval["yolo_evaluation"]["available_slots"]
+            yolo_occ = ai_eval["yolo_evaluation"]["occupied_slots"]
+            factors.append({
+                "name": f"AI YOLO Detection ({yolo_empty} Empty / {yolo_occ} Occupied)",
+                "score": min(98, max(50, 75 + yolo_empty * 2)),
+                "status": "Active Bays Verified",
+                "category": "Deep Learning Vision",
+                "notes": f"YOLOv8 detected {yolo_empty + yolo_occ} total slot configurations with {ai_eval['yolo_evaluation']['occupancy_rate_pct']}% active occupancy."
+            })
+
+            score = int((score * 0.60) + (ai_eval["composite_evaluation"]["overall_score"] * 0.40))
+        except Exception as e:
+            print(f"[AI Vision Assessment] Fallback notice: {e}")
+
+    try:
+        if four_sections_data is None and single_img:
+            from ml_pipeline.land_4section_model import Land4SectionEvaluator
+            four_eval = Land4SectionEvaluator.get_instance()
+            four_sections_data = four_eval.predict_four_sections(
+                single_img,
+                site_attrs=site_attrs,
+                vision_eval=ai_vision_data if isinstance(ai_vision_data, dict) else None,
+            )
+    except Exception as e:
+        print(f"[4-Section Land Model] Fallback notice: {e}")
+
+    detected = (four_sections_data or {}).get("detected_attributes") or {}
+
+    # Factor 1: Road Access Width (Image-detected unless supplied)
+    road = req.road_access_width or detected.get("road_access_width") or "Double Lane (> 16 ft)"
     if "Double Lane" in road:
         factors.append({
             "name": "Road Access & Entry Width",
             "score": 95,
             "status": "Excellent",
             "category": "Accessibility",
-            "notes": "Wide access allows two-way vehicle entry and effortless turnaround in Aizawl traffic."
+            "notes": "Detected wide entry access allowing smooth vehicle entry and turnaround."
         })
     elif "Single Lane" in road:
         score -= 15
@@ -755,7 +831,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
             "score": 70,
             "status": "Moderate",
             "category": "Accessibility",
-            "notes": "Single-lane hill road; requires designated entry/exit signalling or convex mirror."
+            "notes": "Detected single-lane approach; requires designated entry/exit signalling or convex mirror."
         })
         recommendations.append("Install an entrance convex mirror & digital Entry/Exit signal lamp.")
     else:
@@ -765,12 +841,12 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
             "score": 45,
             "status": "Challenging",
             "category": "Accessibility",
-            "notes": "Narrow alley limits larger SUV entry; ideal primarily for 2-wheelers and compact cars."
+            "notes": "Detected narrow entry limits larger SUV entry; better suited for compact cars and 2-wheelers."
         })
         recommendations.append("Restrict large SUVs and focus lot bays on hatchbacks and two-wheelers.")
 
-    # Factor 2: Slope & Terrain Gradient
-    slope = req.hill_slope_angle or "Gentle (0-10 deg)"
+    # Factor 2: Slope & Terrain Gradient (User-provided inclination)
+    slope = req.hill_slope_angle or detected.get("hill_slope_angle") or "Gentle (0-10 deg)"
     if "Gentle" in slope or "Flat" in slope:
         factors.append({
             "name": "Slope & Terrain Incline",
@@ -800,15 +876,15 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         })
         recommendations.append("Carry out earth cut-and-fill levelling or build reinforced steel platform decks.")
 
-    # Factor 3: Ground Surface Condition
-    surface = req.surface_condition or "Paved Concrete"
+    # Factor 3: Ground Surface Condition (Image-detected)
+    surface = req.surface_condition or detected.get("surface_condition") or "Paved Concrete"
     if "Concrete" in surface:
         factors.append({
             "name": "Surface Pavement Durability",
             "score": 95,
             "status": "Superior",
             "category": "Infrastructure",
-            "notes": "Reinforced concrete handles heavy axle loads during heavy Mizoram monsoons."
+            "notes": "Detected concrete pavement handles heavy axle loads during heavy monsoons."
         })
     elif "Asphalt" in surface:
         factors.append({
@@ -816,7 +892,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
             "score": 85,
             "status": "Good",
             "category": "Infrastructure",
-            "notes": "Smooth asphalt surface; periodically check for water seepage cracking."
+            "notes": "Detected asphalt surface; periodically check for water seepage cracking."
         })
     elif "Gravel" in surface:
         score -= 15
@@ -825,7 +901,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
             "score": 60,
             "status": "Needs Work",
             "category": "Infrastructure",
-            "notes": "Loose gravel may skid on slopes during rains; compacting and concreting advised."
+            "notes": "Detected gravel surface may skid on slopes during rains; compacting and concreting advised."
         })
         recommendations.append("Apply compacted paver blocks or concrete topping to eliminate gravel slippage.")
     else:
@@ -835,167 +911,85 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
             "score": 40,
             "status": "Unpaved",
             "category": "Infrastructure",
-            "notes": "Mud & dirt surface becomes slippery during rain; prone to rutting."
+            "notes": "Detected mud or uneven unpaved surface becomes slippery during rain and is prone to rutting."
         })
         recommendations.append("Pave with interlocking concrete paver tiles or 100mm reinforced slab.")
 
-    # Factor 4: Water Drainage & Monsoon Preparedness
-    drain = req.water_drainage or "Adequate Drainage"
-    if "Adequate" in drain:
+    # Factor 4: Water Drainage & Rain Protection (Image-detected)
+    drain = req.water_drainage or detected.get("water_drainage") or "Adequate Drainage"
+    if "Adequate" in drain or "Covered" in drain:
         factors.append({
-            "name": "Drainage & Hill Runoff",
-            "score": 88,
+            "name": "Drainage & Rain Protection",
+            "score": 92 if "Covered" in drain else 88,
             "status": "Effective",
             "category": "Environmental",
-            "notes": "Proper perimeter gutters prevent water pooling and slope erosion."
+            "notes": "Image inspection indicates covered shelter or effective runoff drainage."
         })
     else:
         score -= 15
         factors.append({
-            "name": "Drainage & Hill Runoff",
+            "name": "Drainage & Rain Protection",
             "score": 55,
             "status": "At Risk",
             "category": "Environmental",
-            "notes": "Lack of drainage channels can trigger soil slippage and water logging during rainy season."
+            "notes": "Image inspection detected exposure or waterlogging risk during heavy rain."
         })
-        recommendations.append("Construct reinforced perimeter U-drains connecting to municipal storm runoffs.")
+        recommendations.append("Construct reinforced perimeter U-drains and shed roofing to protect bays from rain.")
 
-    # Factor 5: Lighting & Night Security
-    light = req.lighting_night_safety or "Moderate Streetlight"
+    # Factor 5: Lighting & Night Security (Image-detected)
+    light = req.lighting_night_safety or detected.get("lighting_night_safety") or "Moderate Streetlight"
     if "Bright" in light or "Floodlight" in light:
         factors.append({
             "name": "Night Illumination & CCTV",
             "score": 92,
             "status": "Optimal",
             "category": "Security",
-            "notes": "Sufficient night visibility deters tampering and eases night parking."
+            "notes": "Strong illumination detected, supporting clear visibility and safe parking."
         })
-    else:
+    elif "Moderate" in light:
         score -= 8
         factors.append({
             "name": "Night Illumination & CCTV",
             "score": 68,
             "status": "Moderate",
             "category": "Security",
-            "notes": "Requires high-lumen solar LED floodlights and 24/7 CCTV surveillance setup."
+            "notes": "Moderate lighting detected; supplement with LED floodlights and CCTV."
         })
         recommendations.append("Mount 2x 50W Solar LED motion-sensor floodlights and night-vision IP CCTV.")
-
-    # Real AI Vision Inference Integration
-    ai_vision_data = None
-    four_sections_data = None
-    training_report = None
-    site_attrs = {
-        "road_access_width": req.road_access_width,
-        "surface_condition": req.surface_condition,
-        "hill_slope_angle": req.hill_slope_angle,
-        "lighting_night_safety": req.lighting_night_safety,
-        "security_fencing": req.security_fencing,
-        "water_drainage": req.water_drainage,
-    }
-    single_img = req.image_url or (req.image_urls[0] if req.image_urls and len(req.image_urls) > 0 else None)
-    
-    if single_img:
-        if req.train_on_upload:
-            try:
-                from ml_pipeline.land_4section_model import Land4SectionEvaluator
-                four_eval = Land4SectionEvaluator.get_instance()
-                training_report = four_eval.train_on_uploaded_image(single_img, site_attrs=site_attrs, epochs=4)
-            except Exception as e:
-                print(f"[4-Section Online Train] Notice: {e}")
-
-        try:
-            from ml_pipeline.parking_evaluator import ParkingSpaceEvaluator
-            evaluator = ParkingSpaceEvaluator.get_instance()
-            
-            # Single-shot evaluation mode
-            ai_eval = evaluator.evaluate_parking_image(single_img, capture_mode="auto", site_attrs=site_attrs)
-            ai_vision_data = ai_eval
-            four_sections_data = ai_eval.get("four_sections")
-            
-            # Incorporate AI lighting classification
-            light_score = ai_eval["lighting_analysis"]["lighting_safety_score"]
-            factors.append({
-                "name": f"AI Lighting Analysis ({ai_eval['lighting_analysis']['category']})",
-                "score": light_score,
-                "status": "Safe" if light_score >= 80 else ("Moderate" if light_score >= 60 else "Dim/At Risk"),
-                "category": "Deep Learning Vision",
-                "notes": ai_eval["lighting_analysis"]["recommendation"]
-            })
-
-            # Incorporate U-Net segmentation boundary coverage
-            unet_cov = ai_eval["unet_segmentation"]["parking_ground_coverage_pct"]
-            factors.append({
-                "name": f"AI U-Net Parking Space Delineation ({unet_cov}% coverage)",
-                "score": ai_eval["unet_segmentation"]["boundary_clarity_score"],
-                "status": "High Usability" if unet_cov > 35 else "Irregular/Narrow",
-                "category": "Deep Learning Vision",
-                "notes": f"Surface: {ai_eval['unet_segmentation']['surface_suitability']}."
-            })
-
-            # Incorporate YOLO slot detection
-            yolo_empty = ai_eval["yolo_evaluation"]["available_slots"]
-            yolo_occ = ai_eval["yolo_evaluation"]["occupied_slots"]
-            factors.append({
-                "name": f"AI YOLO Detection ({yolo_empty} Empty / {yolo_occ} Occupied)",
-                "score": min(98, max(50, 75 + yolo_empty * 2)),
-                "status": "Active Bays Verified",
-                "category": "Deep Learning Vision",
-                "notes": f"YOLOv8 detected {yolo_empty + yolo_occ} total slot configurations with {ai_eval['yolo_evaluation']['occupancy_rate_pct']}% active occupancy."
-            })
-
-            # Adjust composite score using AI vision results
-            score = int((score * 0.60) + (ai_eval["composite_evaluation"]["overall_score"] * 0.40))
-            
-            calculated_dims = ai_eval.get("image_dimensions_calculated")
-            if calculated_dims and calculated_dims.get("calculated_area_sqft"):
-                area = calculated_dims["calculated_area_sqft"]
-                area_source = f"Single-Shot Estimate ({calculated_dims['length_ft']}ft x {calculated_dims['width_ft']}ft)"
-            else:
-                area = req.approx_area_sqft or 1200.0
-                area_source = "User Provided"
-
-            if calculated_dims and calculated_dims.get("is_single_slot"):
-                car_capacity = 1
-                bike_capacity = 2
-                monthly_rev = int((1 * 25 * 8 * 26) + (2 * 10 * 8 * 26))
-            else:
-                car_capacity = max(1, int((area * 0.70) / 230))
-                bike_capacity = max(2, int((area * 0.25) / 35))
-                monthly_rev = int((car_capacity * 25 * 8 * 26) + (bike_capacity * 10 * 8 * 26))
-        except Exception as e:
-            print(f"[AI Vision Assessment] Fallback notice: {e}")
-            area = req.approx_area_sqft or 1200.0
-            area_source = "User Provided"
-            car_capacity = max(1, int((area * 0.70) / 230))
-            bike_capacity = max(2, int((area * 0.25) / 35))
-            monthly_rev = int((car_capacity * 25 * 8 * 26) + (bike_capacity * 10 * 8 * 26))
     else:
-        area = req.approx_area_sqft or 1200.0
-        area_source = "User Provided"
-        car_capacity = max(1, int((area * 0.70) / 230))
-        bike_capacity = max(2, int((area * 0.25) / 35))
-        monthly_rev = int((car_capacity * 25 * 8 * 26) + (bike_capacity * 10 * 8 * 26))
+        score -= 18
+        factors.append({
+            "name": "Night Illumination & CCTV",
+            "score": 45,
+            "status": "Dim / Low Visibility",
+            "category": "Security",
+            "notes": "Low illumination detected in image; high-lumen lighting upgrades are required before operation."
+        })
+        recommendations.append("Install bright overhead LED floodlights covering all bays and entry paths.")
 
-    # 4-Section Land Model (Sanitation, Lighting, Security from Rain, Other)
-    try:
-        if four_sections_data is None and single_img:
-            from ml_pipeline.land_4section_model import Land4SectionEvaluator
-            four_eval = Land4SectionEvaluator.get_instance()
-            four_sections_data = four_eval.predict_four_sections(
-                single_img,
-                site_attrs=site_attrs,
-                vision_eval=ai_vision_data if isinstance(ai_vision_data, dict) else None,
-            )
-        if four_sections_data:
-            # Blend 4-section average score into overall feasibility score
-            sec_avg = sum(
-                four_sections_data[k]["score"]
-                for k in ("sanitation", "lighting", "security_from_rain", "other")
-            ) / 4.0
-            score = int(round((score * 0.55) + (sec_avg * 0.45)))
-    except Exception as e:
-        print(f"[4-Section Land Model] Fallback notice: {e}")
+    fencing = req.security_fencing or detected.get("security_fencing") or "Partial Fencing"
+
+    # Capacity & Revenue scaled from user-provided Area (falling back to single-shot estimate if omitted)
+    if req.approx_area_sqft and req.approx_area_sqft > 0:
+        area = float(req.approx_area_sqft)
+        area_source = "User Provided"
+    elif calculated_dims and calculated_dims.get("calculated_area_sqft"):
+        area = float(calculated_dims["calculated_area_sqft"])
+        area_source = f"Single-Shot Estimate ({calculated_dims['length_ft']}ft x {calculated_dims['width_ft']}ft)"
+    else:
+        area = 1500.0
+        area_source = "Default Estimate"
+
+    car_capacity = max(1, int((area * 0.70) / 230))
+    bike_capacity = max(2, int((area * 0.25) / 35))
+    monthly_rev = int((car_capacity * 25 * 8 * 26) + (bike_capacity * 10 * 8 * 26))
+
+    if four_sections_data:
+        sec_avg = sum(
+            four_sections_data[k]["score"]
+            for k in ("sanitation", "lighting", "security_from_rain", "other")
+        ) / 4.0
+        score = int(round((score * 0.55) + (sec_avg * 0.45)))
 
     # Overall Verdict
     final_score = max(35, min(98, score))
@@ -1007,6 +1001,15 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         verdict = "Feasible with Minor Improvements"
     else:
         verdict = "Requires Major Structural Upgrades"
+
+    detected_summary = {
+        "road_access_width": road,
+        "surface_condition": surface,
+        "hill_slope_angle": slope,
+        "lighting_night_safety": light,
+        "security_fencing": fencing,
+        "water_drainage": drain,
+    }
 
     return {
         "score": final_score,
@@ -1020,6 +1023,7 @@ def evaluate_parking_feasibility(req: LandAssessmentRequest):
         "recommendations": recommendations,
         "ai_vision_models": ai_vision_data,
         "four_sections": four_sections_data,
+        "detected_attributes": detected_summary,
         "model_training": training_report,
     }
 
@@ -1033,12 +1037,14 @@ def train_model_on_uploaded_land_image(req: TrainLandImageRequest):
         from ml_pipeline.land_4section_model import Land4SectionEvaluator
         evaluator = Land4SectionEvaluator.get_instance()
         site_attrs = {
-            "road_access_width": req.road_access_width,
-            "surface_condition": req.surface_condition,
-            "hill_slope_angle": req.hill_slope_angle,
-            "lighting_night_safety": req.lighting_night_safety,
-            "security_fencing": req.security_fencing,
-            "water_drainage": req.water_drainage,
+            k: v for k, v in {
+                "road_access_width": req.road_access_width,
+                "surface_condition": req.surface_condition,
+                "hill_slope_angle": req.hill_slope_angle,
+                "lighting_night_safety": req.lighting_night_safety,
+                "security_fencing": req.security_fencing,
+                "water_drainage": req.water_drainage,
+            }.items() if v
         }
         train_res = evaluator.train_on_uploaded_image(
             req.image_data,
@@ -1061,26 +1067,27 @@ def train_model_on_uploaded_land_image(req: TrainLandImageRequest):
 @router.post("/evaluate-land")
 def evaluate_land_for_parking(req: LandAssessmentRequest, db: Session = Depends(get_db)):
     analysis = evaluate_parking_feasibility(req)
-    
+    detected = analysis.get("detected_attributes") or {}
+
     assessment = LandAssessment(
-        land_title=req.land_title.strip(),
-        locality=req.locality.strip(),
-        address=req.address.strip(),
+        land_title=(req.land_title or "Parking Space Assessment").strip(),
+        locality=(req.locality or "Aizawl").strip(),
+        address=(req.address or "Uploaded Site").strip(),
         owner_name=req.owner_name or "Land Owner",
-        contact_phone=req.contact_phone,
-        approx_area_sqft=req.approx_area_sqft,
+        contact_phone=req.contact_phone or "",
+        approx_area_sqft=analysis.get("computed_area_sqft") or req.approx_area_sqft,
         image_url=req.image_url,
         overall_score=analysis["score"],
         viability_verdict=analysis["verdict"],
         estimated_capacity_cars=analysis["car_capacity"],
         estimated_capacity_bikes=analysis["bike_capacity"],
         estimated_monthly_revenue=analysis["monthly_revenue"],
-        surface_condition=req.surface_condition,
-        road_access_width=req.road_access_width,
-        hill_slope_angle=req.hill_slope_angle,
-        lighting_night_safety=req.lighting_night_safety,
-        security_fencing=req.security_fencing,
-        water_drainage=req.water_drainage,
+        surface_condition=detected.get("surface_condition") or req.surface_condition,
+        road_access_width=detected.get("road_access_width") or req.road_access_width,
+        hill_slope_angle=detected.get("hill_slope_angle") or req.hill_slope_angle,
+        lighting_night_safety=detected.get("lighting_night_safety") or req.lighting_night_safety,
+        security_fencing=detected.get("security_fencing") or req.security_fencing,
+        water_drainage=detected.get("water_drainage") or req.water_drainage,
         factors_analysis=analysis["factors"],
         recommendations=analysis["recommendations"],
         created_at=datetime.utcnow()
@@ -1092,6 +1099,7 @@ def evaluate_land_for_parking(req: LandAssessmentRequest, db: Session = Depends(
     
     assessment_dict = assessment.to_dict()
     assessment_dict["four_sections"] = analysis.get("four_sections")
+    assessment_dict["detected_attributes"] = detected
     assessment_dict["ai_vision_models"] = analysis.get("ai_vision_models")
     assessment_dict["model_training"] = analysis.get("model_training")
     assessment_dict["computed_area_sqft"] = analysis.get("computed_area_sqft")

@@ -6,140 +6,37 @@ import {
   AlertTriangle,
   ArrowLeft,
   Sparkles,
-  TrendingUp,
   ShieldCheck,
-  Zap,
-  MapPin,
   Layers,
-  Compass,
   FileCheck,
-  ChevronRight,
-  Info,
   Car,
   Bike,
-  Activity,
   DollarSign,
   Sun,
   CloudRain,
-  Droplets,
-  Cpu,
-  RefreshCw
+  Droplets
 } from 'lucide-react';
 import { submitLandAssessmentApi, trainLandImageModelApi } from '../../services/parkingService';
 import './LandAssessment.css';
 
 export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder }) {
   const fileInputRef = useRef(null);
+  const trainedOnUploadRef = useRef(false);
 
-  // Form inputs
+  // Form inputs (only area & inclination asked from user; all other aspects detected from image)
   const [formData, setFormData] = useState({
-    land_title: '',
-    locality: 'Dawrpui',
-    address: '',
-    owner_name: '',
-    contact_phone: '',
     approx_area_sqft: 1500,
-    road_access_width: 'Double Lane (> 16 ft)',
-    surface_condition: 'Paved Concrete',
-    hill_slope_angle: 'Gentle (0-10 deg)',
-    lighting_night_safety: 'Moderate Streetlight',
-    security_fencing: 'Partial Fencing',
-    water_drainage: 'Adequate Drainage'
+    hill_slope_angle: 'Gentle (0-10 deg)'
   });
 
   const [imagePreview, setImagePreview] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
-  const [trainingModel, setTrainingModel] = useState(false);
-  const [trainingReport, setTrainingReport] = useState(null);
-  const [attrsDirty, setAttrsDirty] = useState(false);
   const [assessmentResult, setAssessmentResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
-
-  const aizawlLocalities = [
-    'Dawrpui',
-    'Zarkawt',
-    'Khatla',
-    'Chanmari',
-    'Mission Veng',
-    'Bawngkawn',
-    'Dinthar',
-    'Tuikual',
-    'Kulikawn',
-    'Ramhlun'
-  ];
-
-  const sampleSampleLandPhotos = [
-    {
-      name: 'Covered Multi-Level Garage (Dawrpui)',
-      url: 'https://images.unsplash.com/photo-1590674899484-d5640e854abe?auto=format&fit=crop&w=800&q=80',
-      title: 'Dawrpui Covered Commercial Garage',
-      locality: 'Dawrpui',
-      area: 2400,
-      surface: 'Paved Concrete',
-      slope: 'Gentle (0-10 deg)',
-      road: 'Double Lane (> 16 ft)',
-      lighting: 'Bright Floodlights & CCTV',
-      fencing: 'Gated & Full Wall Fencing',
-      drainage: 'Adequate Drainage'
-    },
-    {
-      name: 'Open-Air Concrete Deck (Khatla)',
-      url: 'https://images.unsplash.com/photo-1506521781263-d8422e82f27a?auto=format&fit=crop&w=800&q=80',
-      title: 'Khatla Open Concrete Parking Lot',
-      locality: 'Khatla',
-      area: 1800,
-      surface: 'Paved Concrete',
-      slope: 'Gentle (0-10 deg)',
-      road: 'Double Lane (> 16 ft)',
-      lighting: 'Moderate Streetlight',
-      fencing: 'Partial Fencing',
-      drainage: 'Adequate Drainage'
-    },
-    {
-      name: 'Dimly-Lit Covered Bay (Chanmari)',
-      url: 'https://images.unsplash.com/photo-1573348722427-f1d6819fdf98?auto=format&fit=crop&w=800&q=80',
-      title: 'Chanmari Basement Parking Bay',
-      locality: 'Chanmari',
-      area: 1100,
-      surface: 'Paved Concrete',
-      slope: 'Gentle (0-10 deg)',
-      road: 'Single Lane Hill Road (10-15 ft)',
-      lighting: 'Dark / No Lighting',
-      fencing: 'Gated & Full Wall Fencing',
-      drainage: 'Adequate Drainage'
-    }
-  ];
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
     setFormData((prev) => ({ ...prev, [name]: value }));
-    if (['road_access_width', 'surface_condition', 'hill_slope_angle', 'lighting_night_safety', 'security_fencing', 'water_drainage'].includes(name)) {
-      setAttrsDirty(true);
-    }
-  };
-
-  const trainModelOnImage = async (imageDataUrl, customAttrs = null) => {
-    if (!imageDataUrl) return;
-    try {
-      setTrainingModel(true);
-      const attrs = customAttrs || formData;
-      const res = await trainLandImageModelApi({
-        image_data: imageDataUrl,
-        epochs: 5,
-        road_access_width: attrs.road_access_width,
-        surface_condition: attrs.surface_condition,
-        hill_slope_angle: attrs.hill_slope_angle,
-        lighting_night_safety: attrs.lighting_night_safety,
-        security_fencing: attrs.security_fencing,
-        water_drainage: attrs.water_drainage
-      });
-      setTrainingReport(res.training || null);
-      setAttrsDirty(false);
-    } catch (err) {
-      console.warn('Model upload training fallback:', err);
-    } finally {
-      setTrainingModel(false);
-    }
   };
 
   const handleFileChange = (e) => {
@@ -151,34 +48,24 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
       return;
     }
     setErrorMsg('');
+    trainedOnUploadRef.current = false;
 
     const reader = new FileReader();
     reader.onloadend = () => {
       const dataUrl = reader.result;
       setImagePreview(dataUrl);
-      trainModelOnImage(dataUrl);
+      // Silently adapt the 4-section model in background when image is uploaded
+      trainLandImageModelApi({
+        image_data: dataUrl,
+        epochs: 5,
+        hill_slope_angle: formData.hill_slope_angle
+      })
+        .then(() => {
+          trainedOnUploadRef.current = true;
+        })
+        .catch(() => {});
     };
     reader.readAsDataURL(file);
-  };
-
-  const selectSamplePhoto = (sample) => {
-    const updatedAttrs = {
-      ...formData,
-      land_title: sample.title,
-      locality: sample.locality,
-      address: `Near Main Road, ${sample.locality}, Aizawl`,
-      approx_area_sqft: sample.area,
-      surface_condition: sample.surface,
-      hill_slope_angle: sample.slope,
-      road_access_width: sample.road,
-      lighting_night_safety: sample.lighting || formData.lighting_night_safety,
-      security_fencing: sample.fencing || formData.security_fencing,
-      water_drainage: sample.drainage || formData.water_drainage
-    };
-    setImagePreview(sample.url);
-    setFormData(updatedAttrs);
-    setErrorMsg('');
-    trainModelOnImage(sample.url, updatedAttrs);
   };
 
   const handleRunAssessment = async (e) => {
@@ -187,22 +74,18 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
       setErrorMsg('Please upload a parking plot photo.');
       return;
     }
-    if (!formData.land_title.trim()) {
-      setErrorMsg('Please enter a parking parcel name or title.');
-      return;
-    }
 
     try {
       setAnalyzing(true);
       setErrorMsg('');
 
       const payload = {
-        ...formData,
-        approx_area_sqft: parseFloat(formData.approx_area_sqft) || 1200,
+        approx_area_sqft: parseFloat(formData.approx_area_sqft) || 1500,
+        hill_slope_angle: formData.hill_slope_angle,
         image_url: imagePreview,
         image_urls: [imagePreview],
         capture_mode: 'auto',
-        train_on_upload: !trainingReport || attrsDirty
+        train_on_upload: !trainedOnUploadRef.current
       };
 
       const res = await submitLandAssessmentApi(payload);
@@ -217,8 +100,7 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
   const resetForm = () => {
     setAssessmentResult(null);
     setImagePreview(null);
-    setTrainingReport(null);
-    setAttrsDirty(false);
+    trainedOnUploadRef.current = false;
   };
 
   return (
@@ -294,108 +176,24 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
                 style={{ display: 'none' }}
               />
             </div>
-
-            {/* Live On-Upload Model Training Status */}
-            {(trainingModel || trainingReport || imagePreview) && (
-              <div className={`upload-training-card ${trainingModel ? 'is-training' : trainingReport ? 'is-ready' : ''}`}>
-                <div className="training-card-top">
-                  <div className="training-title-wrap">
-                    <Cpu size={16} />
-                    <span>
-                      {trainingModel
-                        ? 'Training 4-Section Model on Uploaded Image...'
-                        : trainingReport
-                        ? 'AI Model Trained on Uploaded Image'
-                        : '4-Section Model Ready to Train'}
-                    </span>
-                  </div>
-                  {imagePreview && !trainingModel && (
-                    <button
-                      type="button"
-                      className="retrain-mini-btn"
-                      onClick={() => trainModelOnImage(imagePreview)}
-                    >
-                      <RefreshCw size={12} />
-                      <span>{trainingReport ? 'Re-train' : 'Train Now'}</span>
-                    </button>
-                  )}
-                </div>
-
-                {trainingModel && (
-                  <p className="training-sub">
-                    Running 5 incremental epochs across Sanitation, Lighting, Security from Rain &amp; Other heads...
-                  </p>
-                )}
-
-                {!trainingModel && trainingReport && (
-                  <div className="training-stats-row">
-                    <span>Epochs: <strong>{trainingReport.epochs_run}</strong></span>
-                    <span>Loss: <strong>{trainingReport.initial_loss} → {trainingReport.final_loss}</strong></span>
-                    <span>Time: <strong>{trainingReport.training_time_ms}ms</strong></span>
-                    <span>Samples: <strong>{trainingReport.total_images_trained}</strong></span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Quick Test Presets */}
-            <div className="sample-presets-block">
-              <span className="presets-label">Or test with Aizawl terrain samples:</span>
-              <div className="presets-list">
-                {sampleSampleLandPhotos.map((sample, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    className="preset-btn"
-                    onClick={() => selectSamplePhoto(sample)}
-                  >
-                    <span>{sample.name}</span>
-                    <ChevronRight size={14} />
-                  </button>
-                ))}
-              </div>
-            </div>
           </div>
 
-          {/* Right Column: Physical & Terrain Factors Form */}
+          {/* Right Column: Area & Inclination Only */}
           <div className="land-factors-card">
             <h3 className="section-title">
-              <Layers size={18} /> 2. Plot Dimensions & Terrain Attributes
+              <Layers size={18} /> 2. Area &amp; Inclination
             </h3>
             <p className="section-desc">
-              Specify ground characteristics for accurate municipal parking approval checks.
+              Enter your plot area and ground slope. Sanitation, lighting, rain protection, surface condition, drainage, road access, and boundary security are detected automatically from your uploaded image.
             </p>
 
             <div className="form-fields-grid">
               <div className="field-group full-width">
-                <label>Plot / Location Title *</label>
-                <input
-                  type="text"
-                  name="land_title"
-                  placeholder="e.g. Dawrpui Bazar Commercial Yard"
-                  value={formData.land_title}
-                  onChange={handleInputChange}
-                  required
-                />
-              </div>
-
-              <div className="field-group">
-                <label>Locality in Aizawl *</label>
-                <select name="locality" value={formData.locality} onChange={handleInputChange}>
-                  {aizawlLocalities.map((loc) => (
-                    <option key={loc} value={loc}>
-                      {loc}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="field-group">
                 <label>Approx. Area (Square Feet) *</label>
                 <input
                   type="number"
                   name="approx_area_sqft"
-                  min="300"
+                  min="200"
                   max="50000"
                   step="50"
                   value={formData.approx_area_sqft}
@@ -405,46 +203,7 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
               </div>
 
               <div className="field-group full-width">
-                <label>Address / Landmark *</label>
-                <input
-                  type="text"
-                  name="address"
-                  placeholder="e.g. Near Sikulpuikawn Junction, Aizawl"
-                  value={formData.address}
-                  onChange={handleInputChange}
-                  required
-                />
-              </div>
-
-              <div className="field-group">
-                <label>Road Access Width</label>
-                <select
-                  name="road_access_width"
-                  value={formData.road_access_width}
-                  onChange={handleInputChange}
-                >
-                  <option value="Double Lane (> 16 ft)">Double Lane (&gt; 16 ft) - Ideal</option>
-                  <option value="Single Lane Hill Road (10-15 ft)">Single Lane Hill Road (10-15 ft)</option>
-                  <option value="Narrow Alley (< 10 ft)">Narrow Alley (&lt; 10 ft) - 2-Wheeler Only</option>
-                </select>
-              </div>
-
-              <div className="field-group">
-                <label>Surface Pavement Condition</label>
-                <select
-                  name="surface_condition"
-                  value={formData.surface_condition}
-                  onChange={handleInputChange}
-                >
-                  <option value="Paved Concrete">Paved Reinforced Concrete</option>
-                  <option value="Asphalt">Bituminous Asphalt</option>
-                  <option value="Compacted Gravel">Compacted Gravel / Paver</option>
-                  <option value="Unpaved / Mud Ground">Unpaved / Mud Ground (Needs Work)</option>
-                </select>
-              </div>
-
-              <div className="field-group">
-                <label>Hill Slope & Gradient</label>
+                <label>Inclination / Hill Slope *</label>
                 <select
                   name="hill_slope_angle"
                   value={formData.hill_slope_angle}
@@ -454,66 +213,6 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
                   <option value="Moderate Slope (10-25 deg)">Moderate Slope (10-25°)</option>
                   <option value="Steep Hill Grade (> 25 deg)">Steep Hill Terrace (&gt; 25°)</option>
                 </select>
-              </div>
-
-              <div className="field-group">
-                <label>Drainage & Monsoon Runoff</label>
-                <select
-                  name="water_drainage"
-                  value={formData.water_drainage}
-                  onChange={handleInputChange}
-                >
-                  <option value="Adequate Drainage">Adequate Gutter / Storm Drains</option>
-                  <option value="Needs Drainage Upgrade">Needs Drainage Culvert Upgrade</option>
-                </select>
-              </div>
-
-              <div className="field-group">
-                <label>Night Lighting & Security</label>
-                <select
-                  name="lighting_night_safety"
-                  value={formData.lighting_night_safety}
-                  onChange={handleInputChange}
-                >
-                  <option value="Bright Floodlights & CCTV">Bright Floodlights & CCTV Available</option>
-                  <option value="Moderate Streetlight">Moderate Streetlight Nearby</option>
-                  <option value="Dark / No Lighting">Dark / No Night Lighting</option>
-                </select>
-              </div>
-
-              <div className="field-group">
-                <label>Boundary & Fencing</label>
-                <select
-                  name="security_fencing"
-                  value={formData.security_fencing}
-                  onChange={handleInputChange}
-                >
-                  <option value="Gated & Full Wall Fencing">Gated & Full Wall Fencing</option>
-                  <option value="Partial Fencing">Partial Retaining Wall / Fence</option>
-                  <option value="Open Boundary">Open Perimeter</option>
-                </select>
-              </div>
-
-              <div className="field-group">
-                <label>Land Owner / Representative</label>
-                <input
-                  type="text"
-                  name="owner_name"
-                  placeholder="e.g. Pu Lalrinmawia"
-                  value={formData.owner_name}
-                  onChange={handleInputChange}
-                />
-              </div>
-
-              <div className="field-group">
-                <label>Contact Phone Number</label>
-                <input
-                  type="text"
-                  name="contact_phone"
-                  placeholder="e.g. +91 98620 XXXXX"
-                  value={formData.contact_phone}
-                  onChange={handleInputChange}
-                />
               </div>
             </div>
 
@@ -526,7 +225,7 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
 
             <button type="submit" className="analyze-submit-btn" disabled={analyzing}>
               <Sparkles size={18} />
-              <span>{analyzing ? 'Evaluating Hill Factors & Capacity...' : 'Check Feasibility & Rent Potential'}</span>
+              <span>{analyzing ? 'Evaluating Image & Capacity...' : 'Check Feasibility & Rent Potential'}</span>
             </button>
           </div>
         </form>
@@ -537,9 +236,9 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
           <div className="result-hero-card">
             <div className="hero-left">
               <span className="analysis-tag">VERDICT REPORT</span>
-              <h2>{assessmentResult.land_title}</h2>
+              <h2>{assessmentResult.land_title || 'Parking Space Assessment'}</h2>
               <p className="result-address">
-                <MapPin size={15} /> {assessmentResult.address}, {assessmentResult.locality}, Aizawl
+                <span>Inclination: {assessmentResult.hill_slope_angle || formData.hill_slope_angle}</span>
               </p>
 
               <div className="verdict-chip-row">
@@ -637,27 +336,6 @@ export default function LandAssessmentPage({ onNavigateBack, onNavigateToFinder 
               </div>
             </div>
           </div>
-
-          {/* Model Training Telemetry Banner */}
-          {(assessmentResult.model_training || trainingReport || assessmentResult.four_sections?.model_metadata) && (() => {
-            const tr = assessmentResult.model_training || trainingReport;
-            const meta = assessmentResult.four_sections?.model_metadata;
-            return (
-              <div className="result-training-banner">
-                <div className="result-training-left">
-                  <Cpu size={18} />
-                  <div>
-                    <strong>{meta?.model_name || 'MobileNetV2 4-Section CNN'}</strong>
-                    <span>
-                      Base: {meta?.pretrained_samples?.toLocaleString() || '10,000'} train / {meta?.test_samples || 400} test images
-                      {tr ? ` • Adapted on upload (${tr.epochs_run} epochs, Loss ${tr.initial_loss} → ${tr.final_loss}, ${tr.training_time_ms}ms)` : ''}
-                    </span>
-                  </div>
-                </div>
-                <span className="result-training-badge">4-Section CNN Active</span>
-              </div>
-            );
-          })()}
 
           {/* 4-SECTION ASSESSMENT OUTPUT: Sanitation, Lighting, Security from Rain, Other */}
           <div className="four-sections-header">

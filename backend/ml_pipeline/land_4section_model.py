@@ -943,12 +943,55 @@ class Land4SectionEvaluator:
         rain_score = int(round(np.clip(nn_scores["security_from_rain"] * nn_w + visual_targets["scores"]["security_from_rain"] * vt_w, 26, 96)))
         oth_score = int(round(np.clip(nn_scores["other"] * nn_w + visual_targets["scores"]["other"] * vt_w, 32, 97)))
 
-        surface = str(site_attrs.get("surface_condition", "Paved Concrete"))
-        drainage = str(site_attrs.get("water_drainage", "Adequate Drainage"))
-        lighting_attr = str(site_attrs.get("lighting_night_safety", "Moderate Streetlight"))
-        road = str(site_attrs.get("road_access_width", "Double Lane (> 16 ft)"))
-        slope = str(site_attrs.get("hill_slope_angle", "Gentle (0-10 deg)"))
-        fencing = str(site_attrs.get("security_fencing", "Partial Fencing"))
+        # Detect attributes directly from image whenever not explicitly supplied
+        if site_attrs.get("surface_condition"):
+            surface = str(site_attrs["surface_condition"])
+        elif telemetry["mud_debris_pct"] > 14.0 or san_score < 52:
+            surface = "Unpaved / Mud Ground"
+        elif telemetry["mud_debris_pct"] > 6.5 or telemetry["paved_uniform_pct"] < 30.0:
+            surface = "Compacted Gravel"
+        elif telemetry["median_luminance"] >= 75 and telemetry["paved_uniform_pct"] >= 45.0:
+            surface = "Paved Concrete"
+        else:
+            surface = "Asphalt"
+
+        if site_attrs.get("lighting_night_safety"):
+            lighting_attr = str(site_attrs["lighting_night_safety"])
+        elif lit_score >= 76:
+            lighting_attr = "Bright Floodlights / Daylight"
+        elif lit_score >= 54:
+            lighting_attr = "Moderate Streetlight"
+        else:
+            lighting_attr = "Dark / No Lighting"
+
+        if site_attrs.get("water_drainage"):
+            drainage = str(site_attrs["water_drainage"])
+        elif telemetry["is_indoor_covered"]:
+            drainage = "Covered / Protected Drainage"
+        elif telemetry["puddle_glint_pct"] > 7.0 or telemetry["mud_debris_pct"] > 12.0 or rain_score < 56:
+            drainage = "Needs Drainage Upgrade"
+        else:
+            drainage = "Adequate Drainage"
+
+        if site_attrs.get("road_access_width"):
+            road = str(site_attrs["road_access_width"])
+        elif oth_score >= 76 or telemetry["structural_lines_detected"] >= 45:
+            road = "Double Lane (> 16 ft)"
+        elif oth_score >= 56 or telemetry["structural_lines_detected"] >= 18:
+            road = "Single Lane Hill Road (10-15 ft)"
+        else:
+            road = "Narrow Alley (< 10 ft)"
+
+        slope = str(site_attrs.get("hill_slope_angle") or "Gentle (0-10 deg)")
+
+        if site_attrs.get("security_fencing"):
+            fencing = str(site_attrs["security_fencing"])
+        elif telemetry["is_indoor_covered"] or telemetry["structural_lines_detected"] >= 55:
+            fencing = "Gated & Full Wall Fencing"
+        elif telemetry["structural_lines_detected"] >= 20 or oth_score >= 62:
+            fencing = "Partial Fencing"
+        else:
+            fencing = "Open Boundary"
 
         # --- Section 1: Sanitation ---
         san_status = "Clean & Hygienic" if san_score >= 76 else ("Moderate Cleanliness" if san_score >= 56 else "Poor / Needs Cleaning")
@@ -1081,6 +1124,14 @@ class Land4SectionEvaluator:
             "lighting": lighting_section,
             "security_from_rain": security_from_rain_section,
             "other": other_section,
+            "detected_attributes": {
+                "surface_condition": surface,
+                "lighting_night_safety": lighting_attr,
+                "water_drainage": drainage,
+                "road_access_width": road,
+                "hill_slope_angle": slope,
+                "security_fencing": fencing,
+            },
             "model_metadata": {
                 "model_name": "MobileNetV2 + LayerNorm 4-Section CNN",
                 "pretrained_samples": self.meta.get("pretrained_samples", 10000),
