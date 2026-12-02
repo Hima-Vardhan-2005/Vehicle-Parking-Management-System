@@ -8,9 +8,9 @@ Full-stack web application built with **React (Vite)**, **FastAPI**, **SQLite (S
 
 - **Interactive Parking Finder & Slot Booking:** Landmark/GPS location search across Mizoram with radius filtering, live **Leaflet / OpenStreetMap** markers, real-time bay availability (`empty`, `booked`, `filled`), slot reservation, cancellation, and booking history ledger.
 - **Rent Land as Parking (Single-Shot AI Evaluation):** Upload a plot photo and enter only plot area and slope inclination. A multi-model vision pipeline detects ground surface, lighting, rain shelter/drainage, road access, perimeter fencing, and single-bay vs. multi-bay car/bike capacity, returning scores across **Sanitation**, **Lighting**, **Security from Rain**, and **Other** with a hoverable calculation breakdown.
-- **4-Section Deep Learning Evaluator:** `MobileNetV2` multi-head model trained on 10,000 images (400 test images) paired with `YOLOv8` vehicle/slot detection, `U-Net` ground segmentation, illumination classification, and OpenCV visual telemetry.
+- **4-Section Deep Learning Evaluator & Guardrails:** `MobileNetV2` multi-head model trained on 170,433 training images (9,140 test images across `CNRPark+EXT`, surveillance frames, and reference lots) paired with `YOLOv8` vehicle/slot detection, `U-Net` ground segmentation, illumination classification, OpenCV telemetry, and automated alerts when uploaded images are not parking spaces or plots.
 - **Admin-Only Verification Workflow:** Registered users whose plots score **70+** can submit verified location details and photos for review; admins sign into an **Admin Verification Panel** (guarded by signed Bearer tokens and `admin` role checks) to approve or reject plots and publish approved spaces to the live map.
-- **Modal Authentication:** Mini modal dialogs for Login and Registration accessible from any view.
+- **Role-Safe Modal Authentication:** Mini modal dialogs for Login and Registration accessible from any view, restricting public sign-ups to standard driver/operator roles.
 
 ---
 
@@ -25,7 +25,7 @@ Vehicle Parking Managemnet System/
 │   ├── models.py                   # User, ParkingLocation, ParkingSlot, BookingHistory, LandAssessment
 │   ├── requirements.txt            # FastAPI, Uvicorn, SQLAlchemy, PyTorch/TorchVision, Ultralytics, OpenCV
 │   ├── ml_pipeline/
-│   │   ├── land_4section_model.py  # MobileNetV2 4-section model (10k train / 400 test)
+│   │   ├── land_4section_model.py  # MobileNetV2 4-section model (170k+ train / 9k test)
 │   │   ├── parking_evaluator.py    # Combined YOLOv8, U-Net, lighting & 4-section evaluator
 │   │   └── models/                 # Trained .pth / .pt checkpoints
 │   └── routes/
