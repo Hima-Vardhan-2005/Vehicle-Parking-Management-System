@@ -190,8 +190,7 @@ export default function RegisterPage({
               </span>
               <select id="regRole" name="role" value={formData.role} onChange={handleChange}>
                 <option value="driver">Vehicle Owner / Driver</option>
-                <option value="operator">Parking Operator / Attendant</option>
-                <option value="admin">System Administrator</option>
+                <option value="operator">Parking Operator / Land Owner</option>
               </select>
             </div>
           </div>

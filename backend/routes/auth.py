@@ -17,6 +17,7 @@ router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 EMAIL_REGEX = r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$'
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+ALLOWED_PUBLIC_ROLES = {"driver", "operator"}
 
 
 def create_auth_token(user: User) -> str:
@@ -97,6 +98,19 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
     email = req.email.strip().lower()
     phone = req.phone.strip()
     password = req.password
+    requested_role = (req.role or "driver").strip().lower()
+
+    if requested_role == "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator accounts cannot be created through public registration.",
+        )
+
+    if requested_role not in ALLOWED_PUBLIC_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid account role. Choose 'driver' or 'operator'.",
+        )
 
     if not full_name or not email or not phone or not password:
         raise HTTPException(status_code=400, detail="Please fill in all required fields")
@@ -115,7 +129,7 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
         full_name=full_name,
         email=email,
         phone=phone,
-        role=req.role
+        role=requested_role
     )
     new_user.set_password(password)
 
